@@ -12,6 +12,7 @@ ROOM_GROUP = 'game-room'
 MAX_PLAYERS = 5
 PLAYER_LEASE_SECONDS = 90
 HEARTBEAT_SECONDS = 30
+CLIENT_HEARTBEAT_TIMEOUT_SECONDS = 75
 MOVE_INTERVAL_SECONDS = 0.05
 MAX_CHAT_LENGTH = 300
 ROOM_MEMBERS_KEY = 'game-room:members'
@@ -152,6 +153,7 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
             ROOM_GROUP,
             {'type': 'player.joined', 'player': self.player},
         )
+        self.last_client_heartbeat = time.monotonic()
         self.heartbeat_task = asyncio.create_task(self._heartbeat())
 
     async def disconnect(self, close_code):
@@ -166,6 +168,10 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
     async def receive_json(self, content, **kwargs):
         if not isinstance(content, dict):
             await self._send_error('Expected a JSON object.')
+            return
+
+        if content.get('type') == 'heartbeat':
+            self.last_client_heartbeat = time.monotonic()
             return
 
         message_type = content.get('type')
@@ -253,6 +259,15 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
     async def _heartbeat(self):
         while True:
             await asyncio.sleep(HEARTBEAT_SECONDS)
+            if (
+                time.monotonic() - self.last_client_heartbeat
+                >= CLIENT_HEARTBEAT_TIMEOUT_SECONDS
+            ):
+                if await self._release_player():
+                    await self._broadcast_player_left(self.player_id)
+                await self.close(code=1011)
+                return
+
             expires_at = _now_ms() + PLAYER_LEASE_SECONDS * 1000
             if settings.REDIS_URL:
                 client = await _redis()
