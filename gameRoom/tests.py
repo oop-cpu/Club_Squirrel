@@ -1,3 +1,4 @@
+import asyncio
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -249,6 +250,49 @@ class RoomPresenceTests(SimpleTestCase):
         finally:
             for communicator in communicators:
                 await communicator.disconnect()
+
+    async def test_disconnected_client_is_removed_after_heartbeats_stop(self):
+        await self._reset_local_players()
+        first = WebsocketCommunicator(
+            authenticated_room_app('first'),
+            '/ws/room/',
+        )
+        second = WebsocketCommunicator(
+            authenticated_room_app('second'),
+            '/ws/room/',
+        )
+        heartbeat_task = None
+        try:
+            with (
+                patch('gameRoom.consumers.HEARTBEAT_SECONDS', 0.01),
+                patch('gameRoom.consumers.CLIENT_HEARTBEAT_TIMEOUT_SECONDS', 0.05),
+            ):
+                self.assertTrue((await first.connect())[0])
+                first_initial = await first.receive_json_from()
+                self.assertTrue((await second.connect())[0])
+                await second.receive_json_from()
+                await first.receive_json_from()
+
+                async def keep_second_alive():
+                    while True:
+                        await second.send_json_to({'type': 'heartbeat'})
+                        await asyncio.sleep(0.01)
+
+                heartbeat_task = asyncio.create_task(keep_second_alive())
+                departure = await second.receive_json_from(timeout=0.5)
+                self.assertEqual(departure, {
+                    'type': 'player_left',
+                    'player_id': first_initial['self_id'],
+                })
+        finally:
+            if heartbeat_task:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+            await first.disconnect()
+            await second.disconnect()
 
 
 class GameRoomViewTests(SimpleTestCase):
