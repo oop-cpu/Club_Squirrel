@@ -894,3 +894,57 @@ body:has(.login-layout) {
         font-size: 20px;
     }
 }
+
+/* Enhanced Help page styling */
+.help-section {
+    transition: border-color 0.2s ease;
+}
+
+.help-section:hover {
+    border-color: #e6ad65;
+}
+
+.help-section h2 {
+    padding-bottom: 10px;
+    border-bottom: 2px solid #a97443;
+}
+
+.help-section h3 {
+    color: #ffcc80;
+    font-size: 19px;
+    margin-top: 20px;
+}
+
+.help-section ul,
+.help-section ol {
+    padding-left: 25px;
+}
+
+.help-section li {
+    margin-bottom: 6px;
+}
+
+/* Enhanced FAQ interactions */
+.help-section details[open] {
+    border-color: #ffcc80;
+    background-color: rgba(49, 94, 77, 0.5);
+}
+
+.help-section summary {
+    padding: 5px;
+}
+
+.help-section summary:focus-visible,
+.help-container .back-button:focus-visible {
+    outline: 3px solid #ffcc80;
+    outline-offset: 4px;
+}
+
+/* Help page back button */
+.help-container .back-button {
+    transition: background-color 0.2s ease;
+}
+
+.help-container .back-button:hover {
+    background-color: #427a64;
+}
