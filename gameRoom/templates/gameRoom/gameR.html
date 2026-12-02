@@ -1,3 +1,4 @@
+
 {% load static %}
 <!DOCTYPE html>
 <html lang="en">
@@ -8,6 +9,26 @@
     <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
 <body class="game-room-body">
+    <!-- Game loading screen -->
+    <div id="loading-screen" role="status" aria-live="polite">
+        <div class="loading-content">
+            <img
+                src="{% static 'images/good_acorn.png' %}"
+                class="loading-acorn"
+                alt=""
+            >
+
+            <h1>Club Squirrel</h1>
+
+            <p>Entering the forest...</p>
+
+            <div class="loading-bar">
+                <div class="loading-progress"></div>
+            </div>
+
+            <p class="loading-text">Gathering acorns...</p>
+        </div>
+    </div>
     <header class="site-header game-room-header">
         <h1>Club Squirrel</h1>
         <a href="{% url 'home:index' %}" class="menu-button">
@@ -52,6 +73,21 @@
     <script>
         (() => {
             const status = document.getElementById('connection-status');
+            const loadingScreen = document.getElementById('loading-screen');
+            const loadingStart = Date.now();
+            const minimumLoadingTime = 20000;
+
+            function hideLoadingScreen() {
+                const elapsed = Date.now() - loadingStart;
+                const remaining = Math.max(0, minimumLoadingTime - elapsed);
+
+                setTimeout(() => {
+                    loadingScreen.classList.add('hidden');
+                }, remaining);
+            }
+
+            // Prevent the loading screen from getting stuck
+            setTimeout(hideLoadingScreen, 60000);
             const roomMessage = document.getElementById('room-message');
             const playArea = document.getElementById('play-area');
             const playersElement = document.getElementById('players');
@@ -117,6 +153,10 @@
                 status.textContent = message;
                 socketReady = connected;
                 chatSend.disabled = !connected;
+
+                if (!connected) {
+                    hideLoadingScreen();
+                }
             }
 
             function renderPlayer(player) {
@@ -185,6 +225,7 @@
                         y = ownPlayer.y;
                     }
                     data.players.forEach(renderPlayer);
+                    hideLoadingScreen();
                 } else if (data.type === 'player_joined' || data.type === 'player_moved') {
                     renderPlayer(data.player);
                 } else if (data.type === 'player_left') {
