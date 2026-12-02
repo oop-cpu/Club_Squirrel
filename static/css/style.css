@@ -894,3 +894,161 @@ body:has(.login-layout) {
         font-size: 20px;
     }
 }
+
+/* Enhanced Help page styling */
+.help-section {
+    transition: border-color 0.2s ease;
+}
+
+.help-section:hover {
+    border-color: #e6ad65;
+}
+
+.help-section h2 {
+    padding-bottom: 10px;
+    border-bottom: 2px solid #a97443;
+}
+
+.help-section h3 {
+    color: #ffcc80;
+    font-size: 19px;
+    margin-top: 20px;
+}
+
+.help-section ul,
+.help-section ol {
+    padding-left: 25px;
+}
+
+.help-section li {
+    margin-bottom: 6px;
+}
+
+/* Enhanced FAQ interactions */
+.help-section details[open] {
+    border-color: #ffcc80;
+    background-color: rgba(49, 94, 77, 0.5);
+}
+
+.help-section summary {
+    padding: 5px;
+}
+
+.help-section summary:focus-visible,
+.help-container .back-button:focus-visible {
+    outline: 3px solid #ffcc80;
+    outline-offset: 4px;
+}
+
+/* Help page back button */
+.help-container .back-button {
+    transition: background-color 0.2s ease;
+}
+
+.help-container .back-button:hover {
+    background-color: #427a64;
+}
+
+/* Game loading screen */
+#loading-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background:
+        linear-gradient(rgba(30, 20, 10, 0.85),
+                        rgba(30, 20, 10, 0.95)),
+        url("../images/bg.png") center / cover;
+    color: #fff0cc;
+    transition: opacity 0.5s ease, visibility 0.5s ease;
+}
+
+.loading-content {
+    width: 90%;
+    max-width: 400px;
+    text-align: center;
+}
+
+.loading-content h1 {
+    font-size: clamp(32px, 8vw, 48px);
+    color: #ffcc80;
+    margin: 20px 0;
+}
+
+.loading-acorn {
+    width: 90px;
+    animation: acorn-bounce 1.2s infinite ease-in-out;
+}
+
+.loading-bar {
+    width: 100%;
+    height: 16px;
+    background-color: #24180f;
+    border: 2px solid #c47b3a;
+    border-radius: 20px;
+    overflow: hidden;
+    margin: 25px auto;
+}
+
+.loading-progress {
+    width: 40%;
+    height: 100%;
+    background: linear-gradient(90deg, #c47b3a, #ffcc80);
+    border-radius: 20px;
+    animation: loading-slide 1.5s infinite ease-in-out;
+}
+
+.loading-text {
+    color: #e6ad65;
+    font-size: 15px;
+}
+
+#loading-screen.hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+@keyframes acorn-bounce {
+    0%, 100% {
+        transform: translateY(0) rotate(-10deg);
+    }
+    50% {
+        transform: translateY(-15px) rotate(10deg);
+    }
+}
+
+@keyframes loading-slide {
+    from {
+        transform: translateX(-100%);
+    }
+    to {
+        transform: translateX(250%);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .loading-acorn,
+    .loading-progress {
+    width: 0%;
+    height: 100%;
+    background: linear-gradient(90deg, #c47b3a, #ffcc80);
+    border-radius: 20px;
+    animation: loading-fill 20s linear forwards;
+}
+
+@keyframes loading-fill {
+    from {
+        width: 0%;
+    }
+    to {
+        width: 100%;
+    }
+}
+
+    #loading-screen {
+        transition: none;
+    }
+}
