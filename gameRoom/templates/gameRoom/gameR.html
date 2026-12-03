@@ -44,6 +44,17 @@
                 <p id="connection-status" role="status" aria-live="polite">Connecting...</p>
             </div>
             <p class="room-instructions">Use WASD, the arrow keys, or the touch controls to move. Up to five players can join.</p>
+            <!-- Player customization -->
+            <div class="avatar-customization">
+                <label for="avatar-select">Customize Your Squirrel:</label>
+
+                <select id="avatar-select">
+                    <option value="classic">Classic Squirrel</option>
+                    <option value="golden">Golden Squirrel</option>
+                    <option value="forest">Forest Squirrel</option>
+                    <option value="shadow">Shadow Squirrel</option>
+                </select>
+            </div>
             <div id="play-area" class="play-area" tabindex="0" aria-label="Game area. Focus here and use WASD or arrow keys to move.">
                 <div id="players" class="players"></div>
             </div>
@@ -98,6 +109,16 @@
             const touchControls = document.querySelector('.touch-controls');
             const username = JSON.parse(document.getElementById('room-username').textContent);
             const players = new Map();
+            const avatarSelect = document.getElementById('avatar-select');
+            const allowedAvatars = ['classic', 'golden', 'forest', 'shadow'];
+
+            let selectedAvatar = localStorage.getItem('squirrelAvatar');
+
+            if (!allowedAvatars.includes(selectedAvatar)) {
+                selectedAvatar = 'classic';
+            }
+
+            avatarSelect.value = selectedAvatar;
             let ownPlayerId = null;
             let socketReady = false;
             let x = 50;
@@ -111,6 +132,28 @@
 
             const socketScheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const socket = new WebSocket(`${socketScheme}//${window.location.host}/ws/room/`);
+            avatarSelect.addEventListener('change', () => {
+            selectedAvatar = avatarSelect.value;
+
+            localStorage.setItem('squirrelAvatar', selectedAvatar);
+
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                    type: 'avatar',
+                    avatar: selectedAvatar
+                }));
+            }
+
+            if (ownPlayerId !== null) {
+                renderPlayer({
+                    id: ownPlayerId,
+                    name: username,
+                    x,
+                    y,
+                    avatar: selectedAvatar
+                });
+            }
+        });
 
             function sendMove() {
                 if (!socketReady || ownPlayerId === null) {
@@ -138,7 +181,13 @@
                 }
                 x = Math.max(0, Math.min(100, x + dx));
                 y = Math.max(0, Math.min(100, y + dy));
-                renderPlayer({id: ownPlayerId, name: username, x, y});
+                renderPlayer({
+                id: ownPlayerId,
+                name: username,
+                x,
+                y,
+                avatar: selectedAvatar
+            });
                 sendMove();
             }
 
@@ -160,21 +209,47 @@
             }
 
             function renderPlayer(player) {
-                let element = players.get(player.id);
-                if (!element) {
-                    element = document.createElement('div');
-                    element.className = 'player-name';
-                    element.dataset.playerId = player.id;
-                    element.setAttribute('aria-label', `${player.name}${player.id === ownPlayerId ? ', you' : ''}`);
-                    playersElement.appendChild(element);
-                    players.set(player.id, element);
-                }
-                element.textContent = player.id === ownPlayerId ? `${player.name} (you)` : player.name;
-                element.style.left = `${player.x}%`;
-                element.style.top = `${player.y}%`;
-                element.classList.toggle('is-self', player.id === ownPlayerId);
-                element.setAttribute('aria-label', `${player.name}${player.id === ownPlayerId ? ', you' : ''}`);
+            let element = players.get(player.id);
+
+            if (!element) {
+                element = document.createElement('div');
+                element.className = 'player-name';
+                element.dataset.playerId = player.id;
+
+                playersElement.appendChild(element);
+                players.set(player.id, element);
             }
+
+            const avatar = player.id === ownPlayerId
+                ? selectedAvatar
+                : player.avatar;
+
+            const avatarImage = document.createElement('img');
+            avatarImage.src = "{% static 'images/squirrelwithsword.png' %}";
+            avatarImage.className = 'player-avatar';
+            avatarImage.alt = '';
+
+            avatarImage.dataset.avatar = allowedAvatars.includes(avatar)
+                ? avatar
+                : 'classic';
+
+            const nameLabel = document.createElement('span');
+            nameLabel.textContent = player.id === ownPlayerId
+                ? `${player.name} (you)`
+                : player.name;
+
+            element.replaceChildren(avatarImage, nameLabel);
+
+            element.style.left = `${player.x}%`;
+            element.style.top = `${player.y}%`;
+
+            element.classList.toggle('is-self', player.id === ownPlayerId);
+
+            element.setAttribute(
+                'aria-label',
+                `${player.name}${player.id === ownPlayerId ? ', you' : ''}`
+            );
+        }
 
             function removePlayer(playerId) {
                 const element = players.get(playerId);
@@ -225,6 +300,12 @@
                         y = ownPlayer.y;
                     }
                     data.players.forEach(renderPlayer);
+
+                    socket.send(JSON.stringify({
+                    type: 'avatar',
+                    avatar: selectedAvatar
+                    }));
+                
                     hideLoadingScreen();
                 } else if (data.type === 'player_joined' || data.type === 'player_moved') {
                     renderPlayer(data.player);

@@ -1052,3 +1052,63 @@ body:has(.login-layout) {
         transition: none;
     }
 }
+/* Player customization menu */
+.avatar-customization {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 15px 0;
+    padding: 12px;
+    background: #3e2c20;
+    border: 2px solid #c9a35c;
+    border-radius: 10px;
+    color: white;
+}
+
+.avatar-customization select {
+    padding: 8px 12px;
+    background: #f5e6c8;
+    color: #3e2c20;
+    border: 1px solid #c9a35c;
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+/* Player appearance */
+.player-name {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+}
+
+.player-avatar {
+    width: 65px;
+    height: 65px;
+    object-fit: contain;
+    pointer-events: none;
+}
+
+/* Squirrel color options */
+.player-avatar[data-avatar="classic"] {
+    filter: none;
+}
+
+.player-avatar[data-avatar="golden"] {
+    filter: sepia(1) saturate(3);
+}
+
+.player-avatar[data-avatar="forest"] {
+    filter: sepia(1) saturate(2) hue-rotate(65deg);
+}
+
+.player-avatar[data-avatar="shadow"] {
+    filter: grayscale(1) brightness(0.55);
+}
+
+/* Highlight your own squirrel */
+.player-name.is-self .player-avatar {
+    outline: 2px solid gold;
+    border-radius: 10px;
+}

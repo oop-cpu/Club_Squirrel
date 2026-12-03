@@ -108,6 +108,7 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
             'name': user.get_username(),
             'x': 50,
             'y': 50,
+            'avatar': 'classic',
         }
         self.joined = False
         self.last_move_at = None
@@ -179,8 +180,57 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
             await self._move(content)
         elif message_type == 'chat':
             await self._chat(content)
+        elif message_type == 'avatar':
+            await self._change_avatar(content)
         else:
             await self._send_error('Unsupported message type.')
+    
+    async def _change_avatar(self, content):
+        avatar = content.get('avatar')
+        allowed_avatars = ['classic', 'golden', 'forest', 'shadow']
+
+        if avatar not in allowed_avatars:
+            await self._send_error('Invalid avatar selection.')
+            return
+
+        self.player['avatar'] = avatar
+
+        if settings.REDIS_URL:
+            client = await _redis()
+            expires_at = _now_ms() + PLAYER_LEASE_SECONDS * 1000
+
+            updated = await client.eval(
+                UPDATE_PLAYER_SCRIPT,
+                2,
+                ROOM_MEMBERS_KEY,
+                ROOM_PLAYERS_KEY,
+                self.player_id,
+                json.dumps(self.player),
+                expires_at,
+            )
+
+            if not updated:
+                await self.close(code=1011)
+                return
+        else:
+            with _local_players_lock:
+                players = _local_players.get(ROOM_GROUP, {})
+                active = self.player_id in players
+
+                if active:
+                    players[self.player_id] = (
+                        time.monotonic() + PLAYER_LEASE_SECONDS,
+                        self.player,
+                    )
+
+            if not active:
+                await self.close(code=1011)
+                return
+
+        await self.channel_layer.group_send(
+            ROOM_GROUP,
+            {'type': 'player.moved', 'player': self.player},
+        )
 
     async def _move(self, content):
         x = content.get('x')
