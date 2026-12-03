@@ -31,11 +31,44 @@
     </div>
     <header class="site-header game-room-header">
         <h1>Club Squirrel</h1>
+
+        <button type="button" id="open-game-menu" class="game-menu-button">
+            ☰ Menu
+        </button>
+        
         <a href="{% url 'home:index' %}" class="menu-button">
             <img class="button-acorn" src="{% static 'images/good_acorn.png' %}" alt="">
             <span>Home</span>
         </a>
     </header>
+    
+    <!-- In-game menu -->
+    <dialog id="game-menu" class="game-menu">
+        <div class="game-menu-content">
+
+            <img
+                src="{% static 'images/good_acorn.png' %}"
+                class="game-menu-acorn"
+                alt=""
+            >
+
+            <h2>Club Squirrel</h2>
+            <p>Game Menu</p>
+
+            <button type="button" id="resume-game">
+                Resume Game
+            </button>
+
+            <a href="{% url 'home:help' %}">
+                How to Play
+            </a>
+
+            <a href="{% url 'home:index' %}">
+                Return Home
+            </a>
+
+        </div>
+    </dialog>
 
     <main class="game-room">
         <section class="game-panel" aria-labelledby="room-title">
@@ -109,6 +142,22 @@
             const touchControls = document.querySelector('.touch-controls');
             const username = JSON.parse(document.getElementById('room-username').textContent);
             const players = new Map();
+            const gameMenu = document.getElementById('game-menu');
+            const openGameMenu = document.getElementById('open-game-menu');
+            const resumeGame = document.getElementById('resume-game');
+
+            openGameMenu.addEventListener('click', () => {
+                stopHeldMove();
+                gameMenu.showModal();
+            });
+
+            resumeGame.addEventListener('click', () => {
+                gameMenu.close();
+            });
+
+            gameMenu.addEventListener('close', () => {
+                playArea.focus();
+            });
             const avatarSelect = document.getElementById('avatar-select');
             const allowedAvatars = ['classic', 'golden', 'forest', 'shadow'];
 
@@ -176,6 +225,9 @@
             }
 
             function movePlayer(dx, dy) {
+                if (gameMenu.open) {
+                    return;
+                }
                 if (!socketReady || ownPlayerId === null) {
                     return;
                 }
