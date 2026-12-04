@@ -1052,3 +1052,218 @@ body:has(.login-layout) {
         transition: none;
     }
 }
+/* Player customization menu */
+.avatar-customization {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 15px 0;
+    padding: 12px;
+    background: #3e2c20;
+    border: 2px solid #c9a35c;
+    border-radius: 10px;
+    color: white;
+}
+
+.avatar-customization select {
+    padding: 8px 12px;
+    background: #f5e6c8;
+    color: #3e2c20;
+    border: 1px solid #c9a35c;
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+/* Player appearance */
+.player-name {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+}
+
+.player-avatar {
+    width: 65px;
+    height: 65px;
+    object-fit: contain;
+    pointer-events: none;
+}
+
+/* Squirrel color options */
+.player-avatar[data-avatar="classic"] {
+    filter: none;
+}
+
+.player-avatar[data-avatar="golden"] {
+    filter: sepia(1) saturate(3);
+}
+
+.player-avatar[data-avatar="forest"] {
+    filter: sepia(1) saturate(2) hue-rotate(65deg);
+}
+
+.player-avatar[data-avatar="shadow"] {
+    filter: grayscale(1) brightness(0.55);
+}
+
+/* Highlight your own squirrel */
+.player-name.is-self .player-avatar {
+    outline: 2px solid gold;
+    border-radius: 10px;
+}
+/* In-game menu button */
+.game-menu-button {
+    background: #80542d;
+    color: #fff;
+    border: 2px solid #c9a35c;
+    border-radius: 10px;
+    padding: 10px 20px;
+    font-size: 16px;
+    cursor: pointer;
+}
+
+.game-menu-button:hover {
+    background: #a06b38;
+}
+
+/* In-game menu window */
+.game-menu {
+    background: #493222;
+    color: #f5e6c8;
+    border: 3px solid #c9a35c;
+    border-radius: 18px;
+    padding: 25px;
+    width: 320px;
+    max-width: 85vw;
+    margin: auto;
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+}
+
+.game-menu::backdrop {
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(5px);
+}
+
+.game-menu-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 15px;
+    text-align: center;
+}
+
+.game-menu-acorn {
+    width: 75px;
+    height: 75px;
+    object-fit: contain;
+}
+
+.game-menu-content button,
+.game-menu-content a {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 12px;
+    background: #80542d;
+    color: white;
+    border: 2px solid #c9a35c;
+    border-radius: 10px;
+    text-decoration: none;
+    font-size: 16px;
+    cursor: pointer;
+    transition: background 0.2s;
+}
+
+.game-menu-content button:hover,
+.game-menu-content a:hover {
+    background: #a06b38;
+}
+
+.game-menu-content button:focus-visible,
+.game-menu-content a:focus-visible,
+.game-menu-button:focus-visible {
+    outline: 3px solid gold;
+    outline-offset: 3px;
+}
+/* In-game settings panel */
+.game-settings-group {
+    width: 100%;
+    margin: 15px 0;
+    padding: 12px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #a67c45;
+    border-radius: 10px;
+}
+
+.game-settings-group label {
+    display: block;
+    color: #f5dfb9;
+    font-weight: bold;
+    margin-bottom: 8px;
+}
+
+.game-settings-group input[type="range"] {
+    width: 100%;
+    accent-color: #d4a55a;
+    cursor: pointer;
+}
+
+.game-settings-group span {
+    color: #e9c68b;
+    font-size: 14px;
+}
+
+.game-settings-group input[type="checkbox"] {
+    accent-color: #d4a55a;
+    width: 18px;
+    height: 18px;
+    cursor: pointer;
+}
+
+#game-settings {
+    max-height: 85vh;
+    overflow-y: auto;
+}
+
+#game-settings h2 {
+    color: #e9c68b;
+    margin-bottom: 15px;
+}
+/* In-game settings polish */
+#game-settings {
+    box-sizing: border-box;
+    width: 340px;
+    max-width: 90vw;
+    padding: 24px;
+    overflow-x: hidden;
+    text-align: center;
+}
+
+#game-settings .game-settings-group {
+    box-sizing: border-box;
+    width: 100%;
+    text-align: left;
+}
+
+#game-settings input[type="range"] {
+    box-sizing: border-box;
+    max-width: 100%;
+    margin: 0;
+}
+
+#close-game-settings {
+    width: 100%;
+    padding: 12px;
+    margin-top: 10px;
+    background: #79512c;
+    color: #fff0d5;
+    border: 1px solid #d4a55a;
+    border-radius: 10px;
+    font-size: 16px;
+    font-weight: bold;
+    cursor: pointer;
+}
+
+#close-game-settings:hover {
+    background: #966b38;
+}
