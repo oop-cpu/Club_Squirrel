@@ -9,6 +9,13 @@
     <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
 <body class="game-room-body">
+    <!-- Forest background ambience -->
+    <audio id="forest-audio" loop preload="none">
+        <source
+            src="{% static 'audio/forest-ambience.wav' %}"
+            type="audio/wav"
+        >
+    </audio>
     <!-- Game loading screen -->
     <div id="loading-screen" role="status" aria-live="polite">
         <div class="loading-content">
@@ -35,7 +42,10 @@
         <button type="button" id="open-game-menu" class="game-menu-button">
             ☰ Menu
         </button>
-        
+        <button type="button" id="toggle-audio" class="game-menu-button">
+            Enable Audio
+        </button>
+
         <a href="{% url 'home:index' %}" class="menu-button">
             <img class="button-acorn" src="{% static 'images/good_acorn.png' %}" alt="">
             <span>Home</span>
@@ -59,6 +69,10 @@
                 Resume Game
             </button>
 
+            <button type="button" id="open-game-settings">
+                Settings
+            </button>
+
             <a href="{% url 'home:help' %}">
                 How to Play
             </a>
@@ -68,6 +82,44 @@
             </a>
 
         </div>
+    </dialog>
+    <!-- In-game settings panel -->
+    <dialog id="game-settings" class="game-menu">
+
+        <img src="{% static 'images/good_acorn.png' %}"
+            alt="Acorn" width="60">
+
+        <h2>Game Settings</h2>
+
+        <div class="game-settings-group">
+            <label for="game-music-volume">Music Volume</label>
+
+            <input type="range" id="game-music-volume"
+                min="0" max="100" value="50">
+
+            <span id="game-music-value">50%</span>
+        </div>
+
+        <div class="game-settings-group">
+            <label for="game-sound-volume">Sound Effects</label>
+
+            <input type="range" id="game-sound-volume"
+                min="0" max="100" value="50">
+
+            <span id="game-sound-value">50%</span>
+        </div>
+
+        <div class="game-settings-group">
+            <label for="game-mute-audio">
+                <input type="checkbox" id="game-mute-audio">
+                Mute All Sounds
+            </label>
+        </div>
+
+        <button type="button" id="close-game-settings">
+            Back to Menu
+        </button>
+
     </dialog>
 
     <main class="game-room">
@@ -114,6 +166,7 @@
     </main>
 
     {{ request.user.get_username|json_script:"room-username" }}
+    <script src="{% static 'js/sound-effects.js' %}"></script>
     <script>
         (() => {
             const status = document.getElementById('connection-status');
@@ -142,9 +195,160 @@
             const touchControls = document.querySelector('.touch-controls');
             const username = JSON.parse(document.getElementById('room-username').textContent);
             const players = new Map();
+            // Menu and button sound effects
+            document.addEventListener('click', (event) => {
+                if (event.target.closest('button, a, select')) {
+                    playSquirrelSound('click');
+                }
+            });
+            // Forest background audio
+            const forestAudio = document.getElementById('forest-audio');
+            const toggleAudio = document.getElementById('toggle-audio');
+
+            let audioSettings = {};
+
+            try {
+                audioSettings = JSON.parse(
+                    localStorage.getItem('clubSquirrelSettings') || '{}'
+                ) || {};
+            } catch {
+                audioSettings = {};
+            }
+
+            // Apply saved volume and mute settings
+            const savedVolume = Number(audioSettings.musicVolume ?? 50);
+
+            forestAudio.volume = Number.isFinite(savedVolume)
+                ? Math.max(0, Math.min(1, savedVolume / 100))
+                : 0.5;
+
+            forestAudio.muted = audioSettings.muteAudio === true;
+            // Restore music position from previous pages
+            forestAudio.addEventListener('loadedmetadata', () => {
+                const position = Number(
+                    sessionStorage.getItem('forestAudioPosition') || 0
+                );
+
+                if (Number.isFinite(position) &&
+                    position >= 0 && position < forestAudio.duration) {
+                    forestAudio.currentTime = position;
+                }
+            });
+
+            // Save music position when leaving the game
+            window.addEventListener('pagehide', () => {
+                sessionStorage.setItem(
+                    'forestAudioPosition', forestAudio.currentTime
+                );
+            });
+            // Automatically start forest ambience
+            async function startForestAudio() {
+                if (forestAudio.muted) return;
+
+                try {
+                    await forestAudio.play();
+                    toggleAudio.textContent = 'Mute Audio';
+
+                    document.removeEventListener('click', startForestAudio);
+                    document.removeEventListener('keydown', startForestAudio);
+                } catch {
+                    // Wait for player interaction if autoplay is blocked
+                }
+            }
+
+            // Try playing when the page loads
+            startForestAudio();
+
+            // Start on first interaction if autoplay is blocked
+            document.addEventListener('click', startForestAudio);
+            document.addEventListener('keydown', startForestAudio);
+
+            // Enable or mute background audio
+            toggleAudio.addEventListener('click', async () => {
+                if (forestAudio.paused || forestAudio.muted) {
+                    forestAudio.muted = false;
+
+                    try {
+                        await forestAudio.play();
+                        toggleAudio.textContent = 'Mute Audio';
+                    } catch {
+                        toggleAudio.textContent = 'Retry Audio';
+                        return;
+                    }
+                } else {
+                    forestAudio.muted = true;
+                    toggleAudio.textContent = 'Enable Audio';
+                }
+
+                audioSettings.muteAudio = forestAudio.muted;
+
+                localStorage.setItem(
+                    'clubSquirrelSettings',
+                    JSON.stringify(audioSettings)
+                );
+            });
+
+            // In-game audio settings
+            const gameSettings = document.getElementById('game-settings');
             const gameMenu = document.getElementById('game-menu');
             const openGameMenu = document.getElementById('open-game-menu');
             const resumeGame = document.getElementById('resume-game');
+            // In-game settings controls
+            const musicSlider = document.getElementById('game-music-volume');
+            const soundSlider = document.getElementById('game-sound-volume');
+            const muteCheckbox = document.getElementById('game-mute-audio');
+
+            // Open settings
+            document.getElementById('open-game-settings')
+                .addEventListener('click', () => {
+                    musicSlider.value = audioSettings.musicVolume ?? 50;
+                    soundSlider.value = audioSettings.soundVolume ?? 50;
+                    muteCheckbox.checked = forestAudio.muted;
+
+                    document.getElementById('game-music-value').textContent =
+                        musicSlider.value + '%';
+
+                    document.getElementById('game-sound-value').textContent =
+                        soundSlider.value + '%';
+
+                    gameSettings.showModal();
+                });
+
+            // Return to menu
+            document.getElementById('close-game-settings')
+                .addEventListener('click', () => {
+                    gameSettings.close();
+                });
+
+            // Save and apply settings
+            function saveGameAudioSettings() {
+                audioSettings.musicVolume = musicSlider.value;
+                audioSettings.soundVolume = soundSlider.value;
+                audioSettings.muteAudio = muteCheckbox.checked;
+
+                forestAudio.volume = musicSlider.value / 100;
+                forestAudio.muted = muteCheckbox.checked;
+
+                document.getElementById('game-music-value').textContent =
+                    musicSlider.value + '%';
+
+                document.getElementById('game-sound-value').textContent =
+                    soundSlider.value + '%';
+
+                toggleAudio.textContent =
+                    forestAudio.muted || forestAudio.paused
+                        ? 'Enable Audio'
+                        : 'Mute Audio';
+
+                localStorage.setItem(
+                    'clubSquirrelSettings',
+                    JSON.stringify(audioSettings)
+                );
+            }
+
+            musicSlider.addEventListener('input', saveGameAudioSettings);
+            soundSlider.addEventListener('input', saveGameAudioSettings);
+            muteCheckbox.addEventListener('change', saveGameAudioSettings);
 
             openGameMenu.addEventListener('click', () => {
                 stopHeldMove();
@@ -241,6 +445,7 @@
                 avatar: selectedAvatar
             });
                 sendMove();
+                playSquirrelSound('move');
             }
 
             function stopHeldMove() {
@@ -365,6 +570,9 @@
                     removePlayer(data.player_id);
                 } else if (data.type === 'chat') {
                     addChatMessage(data.name, data.message);
+                        if (data.name !== username) {
+                            playSquirrelSound('chat');
+                    }
                 } else if (data.type === 'error') {
                     roomMessage.textContent = data.message;
                 }

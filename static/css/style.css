@@ -1185,3 +1185,85 @@ body:has(.login-layout) {
     outline: 3px solid gold;
     outline-offset: 3px;
 }
+/* In-game settings panel */
+.game-settings-group {
+    width: 100%;
+    margin: 15px 0;
+    padding: 12px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid #a67c45;
+    border-radius: 10px;
+}
+
+.game-settings-group label {
+    display: block;
+    color: #f5dfb9;
+    font-weight: bold;
+    margin-bottom: 8px;
+}
+
+.game-settings-group input[type="range"] {
+    width: 100%;
+    accent-color: #d4a55a;
+    cursor: pointer;
+}
+
+.game-settings-group span {
+    color: #e9c68b;
+    font-size: 14px;
+}
+
+.game-settings-group input[type="checkbox"] {
+    accent-color: #d4a55a;
+    width: 18px;
+    height: 18px;
+    cursor: pointer;
+}
+
+#game-settings {
+    max-height: 85vh;
+    overflow-y: auto;
+}
+
+#game-settings h2 {
+    color: #e9c68b;
+    margin-bottom: 15px;
+}
+/* In-game settings polish */
+#game-settings {
+    box-sizing: border-box;
+    width: 340px;
+    max-width: 90vw;
+    padding: 24px;
+    overflow-x: hidden;
+    text-align: center;
+}
+
+#game-settings .game-settings-group {
+    box-sizing: border-box;
+    width: 100%;
+    text-align: left;
+}
+
+#game-settings input[type="range"] {
+    box-sizing: border-box;
+    max-width: 100%;
+    margin: 0;
+}
+
+#close-game-settings {
+    width: 100%;
+    padding: 12px;
+    margin-top: 10px;
+    background: #79512c;
+    color: #fff0d5;
+    border: 1px solid #d4a55a;
+    border-radius: 10px;
+    font-size: 16px;
+    font-weight: bold;
+    cursor: pointer;
+}
+
+#close-game-settings:hover {
+    background: #966b38;
+}
