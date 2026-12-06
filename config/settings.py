@@ -9,12 +9,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.0/howto/deployment/checklist/
 
-SECRET_KEY = os.environ.get(
-    'SECRET_KEY',
-    'django-insecure-fallback-dev-key-change-this-in-production'
-)
+_development_secret_key = 'django-insecure-fallback-dev-key-change-this-in-production'
+SECRET_KEY = os.environ.get('SECRET_KEY', _development_secret_key)
 
 DEBUG = os.environ.get('DEBUG', 'True').lower() in ('true', '1', 't')
+
+if not DEBUG and (
+    not os.environ.get('SECRET_KEY')
+    or SECRET_KEY == _development_secret_key
+):
+    raise ImproperlyConfigured('Set SECRET_KEY for production.')
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -85,28 +89,25 @@ ASGI_APPLICATION = 'config.asgi.application'
 
 REDIS_URL = os.environ.get('REDIS_URL')
 
-if REDIS_URL:
-    CHANNEL_LAYERS = {
-        'default': {
-            'BACKEND': 'channels_redis.core.RedisChannelLayer',
-            'CONFIG': {
-                'hosts': [REDIS_URL],
-            },
-        },
-    }
-elif DEBUG:
-    CHANNEL_LAYERS = {
-        'default': {
-            'BACKEND': 'channels.layers.InMemoryChannelLayer',
-        },
-    }
-else:
+if not REDIS_URL and not DEBUG:
     raise ImproperlyConfigured('Set REDIS_URL for production.')
+
+# Room state and WebSocket fanout are authoritative in one ASGI process.
+# Redis is accessed directly by the bounded persistence worker, never by
+# Channels' message path for real-time movement broadcasts.
+CHANNEL_LAYERS = {
+    'default': {
+        'BACKEND': 'channels.layers.InMemoryChannelLayer',
+    },
+}
 
 # Database
 # Uses PostgreSQL on Railway via DATABASE_URL; falls back to SQLite for local development
 # Force PostgreSQL in production via DATABASE_URL; fallback to SQLite only for local dev
 DATABASE_URL = os.environ.get('DATABASE_URL')
+
+if not DATABASE_URL and not DEBUG:
+    raise ImproperlyConfigured('Set DATABASE_URL for production.')
 
 if DATABASE_URL:
     DATABASES = {
@@ -166,3 +167,5 @@ if not DEBUG:
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True

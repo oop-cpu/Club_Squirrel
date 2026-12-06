@@ -1,290 +1,449 @@
 import asyncio
 import json
-import threading
+import logging
+import math
+import re
 import time
+import unicodedata
 import uuid
+from collections import deque
 
+from channels.consumer import get_handler_name
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
-from django.conf import settings
-from redis.asyncio import Redis
 
-ROOM_GROUP = 'game-room'
-MAX_PLAYERS = 5
-PLAYER_LEASE_SECONDS = 90
-HEARTBEAT_SECONDS = 30
-CLIENT_HEARTBEAT_TIMEOUT_SECONDS = 75
+from .network import (
+    MAX_PENDING_CONNECTIONS,
+    MAX_PLAYERS,
+    MAX_ROOMS,
+    MAX_RECONNECT_RESERVATIONS,
+    OutboundBuffer,
+    PlayerState,
+    RECONNECT_GRACE_SECONDS,
+    RoomState,
+    get_persistence_worker,
+    get_state_lock,
+    pending_connections,
+    reconnect_reservations,
+    rooms,
+    user_sessions,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_ROOM_ID_LENGTH = 32
+MAX_DISPLAY_NAME_LENGTH = 32
+MAX_INBOUND_BYTES = 4096
+JOIN_TIMEOUT_SECONDS = 10
+HEARTBEAT_INTERVAL_SECONDS = 2
+PLAYER_TIMEOUT_SECONDS = 15
 MOVE_INTERVAL_SECONDS = 0.05
+MOVE_SPEED_UNITS_PER_SECOND = 20.0
+MAX_MOVE_DELTA_SECONDS = 0.1
 MAX_CHAT_LENGTH = 300
-ROOM_MEMBERS_KEY = 'game-room:members'
-ROOM_PLAYERS_KEY = 'game-room:players'
-
-_local_players = {}
-_local_players_lock = threading.Lock()
-_redis_client = None
-
-ADMIT_PLAYER_SCRIPT = """
-local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-for _, player_id in ipairs(expired) do
-    redis.call('HDEL', KEYS[2], player_id)
-end
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then
-    return {0, {}, expired}
-end
-local existing = redis.call('HVALS', KEYS[2])
-redis.call('ZADD', KEYS[1], ARGV[3], ARGV[4])
-redis.call('HSET', KEYS[2], ARGV[4], ARGV[5])
-return {1, existing, expired}
-"""
-
-HEARTBEAT_SCRIPT = """
-local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-for _, player_id in ipairs(expired) do
-    redis.call('HDEL', KEYS[2], player_id)
-end
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-local renewed = 0
-if redis.call('ZSCORE', KEYS[1], ARGV[2]) then
-    redis.call('ZADD', KEYS[1], ARGV[3], ARGV[2])
-    renewed = 1
-end
-return {expired, renewed}
-"""
-
-UPDATE_PLAYER_SCRIPT = """
-if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
-    redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
-    redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
-    return 1
-end
-return 0
-"""
-
-RELEASE_PLAYER_SCRIPT = """
-local removed = redis.call('ZREM', KEYS[1], ARGV[1])
-redis.call('HDEL', KEYS[2], ARGV[1])
-return removed
-"""
+MAX_CHAT_MESSAGES_PER_WINDOW = 5
+CHAT_RATE_WINDOW_SECONDS = 10
+MESSAGE_RATE_LIMIT = 40
+MESSAGE_RATE_WINDOW_SECONDS = 1
+MAX_SEQUENCE_GAP = 10_000
+ALLOWED_AVATARS = frozenset({'classic', 'golden', 'forest', 'shadow'})
+ROOM_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
 
 
-def _now_ms():
-    return int(time.time() * 1000)
+def _strict_json_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
 
 
-async def _redis():
-    global _redis_client
-    if _redis_client is None:
-        _redis_client = Redis.from_url(settings.REDIS_URL, decode_responses=True)
-    return _redis_client
+def _strict_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'Duplicate JSON field: {key}')
+        result[key] = value
+    return result
 
 
-async def _admit_local_player(player_id, player):
-    with _local_players_lock:
-        now = time.monotonic()
-        players = _local_players.setdefault(ROOM_GROUP, {})
-        expired = [
-            existing_id for existing_id, (expires_at, _) in players.items()
-            if expires_at <= now
-        ]
-        for existing_id in expired:
-            del players[existing_id]
-        if len(players) >= MAX_PLAYERS:
-            return False, [], expired
-        existing = [value for _, value in players.values()]
-        players[player_id] = (now + PLAYER_LEASE_SECONDS, player)
-        return True, existing, expired
+def _valid_display_name(value, fallback):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        value = fallback
+    if not value or len(value) > MAX_DISPLAY_NAME_LENGTH:
+        return None
+    if any(unicodedata.category(character).startswith('C') for character in value):
+        return None
+    return value
+
+
+def _spawn_position(room):
+    occupied = {(player.x, player.y) for player in room.players.values()}
+    occupied.update(
+        (reservation['player'].x, reservation['player'].y)
+        for reservation in reconnect_reservations.values()
+        if reservation['player'].room_id == room.room_id
+    )
+    # A 10 by 10 grid keeps all initial positions within the room bounds.
+    for row in range(10):
+        for column in range(10):
+            position = (5.0 + column * 10, 5.0 + row * 10)
+            if position not in occupied:
+                return position
+    return None
 
 
 class GameRoomConsumer(AsyncJsonWebsocketConsumer):
+    async def dispatch(self, message):
+        # This consumer performs no ORM work. Avoid Channels' per-frame
+        # synchronous connection cleanup on the high-frequency socket path.
+        handler = getattr(self, get_handler_name(message), None)
+        if handler is None:
+            raise ValueError(f"No handler for message type {message['type']}")
+        await handler(message)
+
     async def connect(self):
-        user = self.scope['user']
-        if not user.is_authenticated:
+        self.user = self.scope.get('user')
+        self.joined = False
+        self.cleaned = False
+        self.superseded = False
+        self.pending_reserved = False
+        self.room = None
+        self.player = None
+        self.session_id = None
+        self.outbound = OutboundBuffer()
+        self.send_lock = asyncio.Lock()
+        self.sender_task = None
+        self.join_timeout_task = None
+        self.heartbeat_task = None
+        self.message_times = deque()
+        self.chat_times = deque()
+        self.last_avatar_at = None
+        self.last_rate_error_at = 0.0
+        self.close_scheduled = False
+        self.graceful_leave = False
+
+        if not self.user or not self.user.is_authenticated:
             await self.close(code=4401)
             return
 
-        self.player_id = uuid.uuid4().hex
-        self.player = {
-            'id': self.player_id,
-            'name': user.get_username(),
-            'x': 50,
-            'y': 50,
-            'avatar': 'classic',
-        }
-        self.joined = False
-        self.last_move_at = None
-        await self.channel_layer.group_add(ROOM_GROUP, self.channel_name)
-
-        if settings.REDIS_URL:
-            client = await _redis()
-            now = _now_ms()
-            admitted, existing, expired = await client.eval(
-                ADMIT_PLAYER_SCRIPT,
-                2,
-                ROOM_MEMBERS_KEY,
-                ROOM_PLAYERS_KEY,
-                now,
-                MAX_PLAYERS,
-                now + PLAYER_LEASE_SECONDS * 1000,
-                self.player_id,
-                json.dumps(self.player),
-            )
-            existing = [json.loads(player) for player in existing]
-        else:
-            admitted, existing, expired = await _admit_local_player(
-                self.player_id,
-                self.player,
-            )
-
-        for player_id in expired:
-            await self._broadcast_player_left(player_id)
-
-        if not admitted:
-            await self.channel_layer.group_discard(ROOM_GROUP, self.channel_name)
+        rejected = False
+        async with get_state_lock():
+            active_count = sum(len(room.players) for room in rooms.values())
+            if len(pending_connections) + active_count >= MAX_PENDING_CONNECTIONS:
+                rejected = True
+            else:
+                pending_connections.add(self.channel_name)
+                self.pending_reserved = True
+        if rejected:
             await self.close(code=4429)
             return
 
-        self.joined = True
         await self.accept()
-        await self.send_json({
-            'type': 'players',
-            'self_id': self.player_id,
-            'players': existing + [self.player],
-        })
-        await self.channel_layer.group_send(
-            ROOM_GROUP,
-            {'type': 'player.joined', 'player': self.player},
-        )
-        self.last_client_heartbeat = time.monotonic()
-        self.heartbeat_task = asyncio.create_task(self._heartbeat())
+        self.sender_task = asyncio.create_task(self._send_loop())
+        self.join_timeout_task = asyncio.create_task(self._join_timeout())
 
-    async def disconnect(self, close_code):
-        if getattr(self, 'joined', False):
-            task = getattr(self, 'heartbeat_task', None)
-            if task:
-                task.cancel()
-            if await self._release_player():
-                await self._broadcast_player_left(self.player_id)
-        await self.channel_layer.group_discard(ROOM_GROUP, self.channel_name)
+    async def receive(self, text_data=None, bytes_data=None):
+        if bytes_data is not None:
+            if len(bytes_data) > MAX_INBOUND_BYTES:
+                await self.close(code=1009)
+                return
+            if not self._allow_message():
+                return
+            await self._send_error('Binary messages are not supported.')
+            return
+        if text_data is None or len(text_data.encode('utf-8')) > MAX_INBOUND_BYTES:
+            await self.close(code=1009)
+            return
+        if not self._allow_message():
+            return
+        try:
+            content = json.loads(
+                text_data,
+                parse_constant=_strict_json_constant,
+                object_pairs_hook=_strict_json_object,
+            )
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+            await self._send_error('Message must be valid JSON.')
+            return
+        await self.receive_json(content)
 
     async def receive_json(self, content, **kwargs):
-        if not isinstance(content, dict):
-            await self._send_error('Expected a JSON object.')
+        if not isinstance(content, dict) or not isinstance(content.get('type'), str):
+            await self._send_error('Expected a JSON object with a message type.')
             return
 
-        if content.get('type') == 'heartbeat':
-            self.last_client_heartbeat = time.monotonic()
+        if not self.joined:
+            if content.get('type') != 'join':
+                await self._send_error('Join the room before sending other messages.')
+                return
+            await self._join(content)
             return
 
-        message_type = content.get('type')
-        if message_type == 'move':
+        message_type = content['type']
+        expected_keys = {
+            'heartbeat': {'type'},
+            'move': {'type', 'dx', 'dy', 'sequence'},
+            'chat': {'type', 'message'},
+            'avatar': {'type', 'avatar'},
+            'leave': {'type'},
+        }.get(message_type)
+        if expected_keys is None:
+            await self._send_error('Unsupported message type.')
+            return
+        if set(content) != expected_keys:
+            await self._send_error('Message fields do not match the message type.')
+            return
+
+        if message_type == 'heartbeat':
+            await self._heartbeat()
+        elif message_type == 'move':
             await self._move(content)
         elif message_type == 'chat':
             await self._chat(content)
         elif message_type == 'avatar':
             await self._change_avatar(content)
         else:
-            await self._send_error('Unsupported message type.')
-    
-    async def _change_avatar(self, content):
-        avatar = content.get('avatar')
-        allowed_avatars = ['classic', 'golden', 'forest', 'shadow']
+            await self._leave()
 
-        if avatar not in allowed_avatars:
-            await self._send_error('Invalid avatar selection.')
+    async def _join(self, content):
+        if set(content) != {'type', 'room_id', 'display_name'}:
+            await self._send_error('Join requires a room ID and display name.')
+            return
+        room_id = content.get('room_id')
+        if (
+            not isinstance(room_id, str)
+            or len(room_id) > MAX_ROOM_ID_LENGTH
+            or not ROOM_ID_PATTERN.fullmatch(room_id)
+        ):
+            await self._send_error('Invalid room ID.')
+            return
+        name = _valid_display_name(content.get('display_name'), self.user.get_username())
+        if name is None:
+            await self._send_error('Display names must be 1 to 32 printable characters.')
             return
 
-        self.player['avatar'] = avatar
-
-        if settings.REDIS_URL:
-            client = await _redis()
-            expires_at = _now_ms() + PLAYER_LEASE_SECONDS * 1000
-
-            updated = await client.eval(
-                UPDATE_PLAYER_SCRIPT,
-                2,
-                ROOM_MEMBERS_KEY,
-                ROOM_PLAYERS_KEY,
-                self.player_id,
-                json.dumps(self.player),
-                expires_at,
+        old_consumer = None
+        rejection = None
+        async with get_state_lock():
+            user_id = str(self.user.pk)
+            previous = user_sessions.get(user_id)
+            now = time.monotonic()
+            for reserved_user, cached in list(reconnect_reservations.items()):
+                if cached['expires_at'] <= now:
+                    reconnect_reservations.pop(reserved_user, None)
+            reservation = reconnect_reservations.get(user_id)
+            previous_player = (
+                previous['player'] if previous
+                else reservation['player'] if reservation
+                else None
             )
+            active_count = sum(len(room.players) for room in rooms.values())
+            reserved_count = sum(
+                1 for cached in reconnect_reservations.values()
+                if cached['player'].user_id not in user_sessions
+            )
+            room_reserved_count = sum(
+                1 for cached in reconnect_reservations.values()
+                if cached['player'].room_id == room_id
+                and cached['player'].user_id not in user_sessions
+            )
+            target_room = rooms.get(room_id)
+            if target_room is None and len(rooms) >= MAX_ROOMS:
+                rejection = 'The server is at its room capacity.'
+            elif previous is None and reservation is None and active_count + reserved_count >= MAX_PLAYERS:
+                rejection = 'The server is at its player capacity.'
+            elif (
+                (len(target_room.players) if target_room else 0) + room_reserved_count >= MAX_PLAYERS
+                and not (previous and previous['room'] is target_room)
+                and not (reservation and reservation['player'].room_id == room_id)
+            ):
+                rejection = 'The room is full.'
+            else:
+                if target_room is None:
+                    target_room = RoomState(room_id)
+                    rooms[room_id] = target_room
 
-            if not updated:
-                await self.close(code=1011)
-                return
-        else:
-            with _local_players_lock:
-                players = _local_players.get(ROOM_GROUP, {})
-                active = self.player_id in players
+                if previous:
+                    previous_room = previous['room']
+                    old_consumer = previous['consumer']
+                    old_consumer.superseded = True
+                    old_consumer.joined = False
+                    if previous_room.connections.get(old_consumer.channel_name) is old_consumer:
+                        previous_room.connections.pop(old_consumer.channel_name, None)
+                    if previous_room is not target_room:
+                        previous_room.players.pop(previous_player.player_id, None)
+                        previous_room.sequence += 1
+                        self._broadcast_locked(previous_room, {
+                            'type': 'player_left',
+                            'player_id': previous_player.player_id,
+                            'sequence': previous_room.sequence,
+                            'server_time_ms': int(time.time() * 1000),
+                        })
+                        if not previous_room.players:
+                            rooms.pop(previous_room.room_id, None)
 
-                if active:
-                    players[self.player_id] = (
-                        time.monotonic() + PLAYER_LEASE_SECONDS,
-                        self.player,
+                generation = (
+                    previous_player.session_generation + 1
+                    if previous_player else 1
+                )
+                player_id = previous_player.player_id if previous_player else uuid.uuid4().hex
+                session_id = uuid.uuid4().hex
+                if previous_player and previous_player.room_id == room_id:
+                    x, y = previous_player.x, previous_player.y
+                    avatar = previous_player.avatar
+                else:
+                    spawn = _spawn_position(target_room)
+                    if spawn is None:
+                        rejection = 'The room is full.'
+                        player_id = None
+                    else:
+                        x, y = spawn
+                        avatar = 'classic'
+
+                if rejection is None:
+                    if self.pending_reserved:
+                        pending_connections.discard(self.channel_name)
+                        self.pending_reserved = False
+                    self.player = PlayerState(
+                        player_id=player_id,
+                        session_id=session_id,
+                        session_generation=generation,
+                        user_id=user_id,
+                        room_id=room_id,
+                        name=name,
+                        avatar=avatar,
+                        x=x,
+                        y=y,
                     )
+                    self.session_id = session_id
+                    self.room = target_room
+                    self.joined = True
+                    self.cleaned = False
+                    target_room.players[player_id] = self.player
+                    target_room.connections[self.channel_name] = self
+                    user_sessions[user_id] = {
+                        'player': self.player,
+                        'room': target_room,
+                        'consumer': self,
+                    }
+                    reconnect_reservations.pop(user_id, None)
 
-            if not active:
-                await self.close(code=1011)
-                return
+                    target_room.sequence += 1
+                    snapshot = {
+                        'type': 'joined',
+                        'room_id': room_id,
+                        'self_id': player_id,
+                        'session_id': session_id,
+                        'sequence': target_room.sequence,
+                        'server_time_ms': int(time.time() * 1000),
+                        'players': [player.public() for player in target_room.players.values()],
+                    }
+                    self.enqueue(snapshot)
+                    if previous and previous['room'] is target_room:
+                        event_type = 'player_updated'
+                    else:
+                        event_type = 'player_joined'
+                    self._broadcast_locked(target_room, {
+                        'type': event_type,
+                        'player': self.player.public(),
+                        'sequence': target_room.sequence,
+                        'server_time_ms': int(time.time() * 1000),
+                    }, exclude=self)
+                    worker = get_persistence_worker()
+                    if worker:
+                        worker.enqueue_state(self.player)
 
-        await self.channel_layer.group_send(
-            ROOM_GROUP,
-            {'type': 'player.moved', 'player': self.player},
-        )
+        if old_consumer:
+            asyncio.create_task(old_consumer.close(code=4001))
+        if rejection:
+            if rejection in ('The server is at its player capacity.', 'The room is full.'):
+                await self.close(code=4429)
+            else:
+                await self._send_error(rejection)
+            return
+        if self.join_timeout_task:
+            self.join_timeout_task.cancel()
+        self.heartbeat_task = asyncio.create_task(self._watch_heartbeat())
 
     async def _move(self, content):
-        x = content.get('x')
-        y = content.get('y')
+        dx, dy, sequence = content.get('dx'), content.get('dy'), content.get('sequence')
         if (
-            isinstance(x, bool) or not isinstance(x, (int, float))
-            or isinstance(y, bool) or not isinstance(y, (int, float))
-            or not 0 <= x <= 100 or not 0 <= y <= 100
+            type(dx) is not int or type(dy) is not int
+            or dx not in (-1, 0, 1) or dy not in (-1, 0, 1)
+            or (dx == 0 and dy == 0)
+            or type(sequence) is not int or sequence < 1
         ):
-            await self._send_error('Position values must be between 0 and 100.')
+            await self._send_error('Movement input or sequence is invalid.')
             return
 
         now = time.monotonic()
-        if (
-            self.last_move_at is not None
-            and now - self.last_move_at < MOVE_INTERVAL_SECONDS
-        ):
-            return
-        self.last_move_at = now
+        async with get_state_lock():
+            player = self._active_player_locked()
+            if not player:
+                return
+            if sequence <= player.last_input_sequence:
+                await self._send_error('Movement sequence is stale.')
+                return
+            if sequence - player.last_input_sequence > MAX_SEQUENCE_GAP:
+                await self._send_error('Movement sequence is outside the allowed range.')
+                return
+            player.last_activity = now
+            if player.last_move_at is not None and now - player.last_move_at < MOVE_INTERVAL_SECONDS:
+                await self._rate_limit_error('Movement updates are arriving too quickly.')
+                return
 
-        self.player['x'] = x
-        self.player['y'] = y
-        if settings.REDIS_URL:
-            client = await _redis()
-            expires_at = _now_ms() + PLAYER_LEASE_SECONDS * 1000
-            updated = await client.eval(
-                UPDATE_PLAYER_SCRIPT,
-                2,
-                ROOM_MEMBERS_KEY,
-                ROOM_PLAYERS_KEY,
-                self.player_id,
-                json.dumps(self.player),
-                expires_at,
+            delta = (
+                MOVE_INTERVAL_SECONDS if player.last_move_at is None
+                else min(max(now - player.last_move_at, 0.0), MAX_MOVE_DELTA_SECONDS)
             )
-            if not updated:
-                await self.close(code=1011)
-                return
-        else:
-            with _local_players_lock:
-                players = _local_players.get(ROOM_GROUP, {})
-                active = self.player_id in players
-                if active:
-                    players[self.player_id] = (
-                        time.monotonic() + PLAYER_LEASE_SECONDS,
-                        self.player,
-                    )
-            if not active:
-                await self.close(code=1011)
-                return
+            magnitude = math.hypot(dx, dy)
+            distance = MOVE_SPEED_UNITS_PER_SECOND * delta
+            player.x = round(max(0.0, min(100.0, player.x + dx / magnitude * distance)), 3)
+            player.y = round(max(0.0, min(100.0, player.y + dy / magnitude * distance)), 3)
+            player.last_move_at = now
+            player.last_input_sequence = sequence
+            player.state_version += 1
+            self.room.sequence += 1
+            event = {
+                'type': 'player_moved',
+                'player': player.public(),
+                'sequence': self.room.sequence,
+                'input_sequence': sequence,
+                'server_time_ms': int(time.time() * 1000),
+            }
+            self._broadcast_locked(self.room, event)
+            worker = get_persistence_worker()
+            if worker:
+                worker.enqueue_state(player)
 
-        await self.channel_layer.group_send(
-            ROOM_GROUP,
-            {'type': 'player.moved', 'player': self.player},
-        )
+    async def _change_avatar(self, content):
+        avatar = content.get('avatar')
+        if not isinstance(avatar, str) or avatar not in ALLOWED_AVATARS:
+            await self._send_error('Invalid avatar selection.')
+            return
+        now = time.monotonic()
+        async with get_state_lock():
+            player = self._active_player_locked()
+            if not player:
+                return
+            if self.last_avatar_at is not None and now - self.last_avatar_at < 0.25:
+                await self._rate_limit_error('Avatar updates are arriving too quickly.')
+                return
+            player.last_activity = now
+            self.last_avatar_at = now
+            if player.avatar == avatar:
+                return
+            player.avatar = avatar
+            player.state_version += 1
+            self.room.sequence += 1
+            self._broadcast_locked(self.room, {
+                'type': 'player_updated',
+                'player': player.public(),
+                'sequence': self.room.sequence,
+                'server_time_ms': int(time.time() * 1000),
+            })
+            worker = get_persistence_worker()
+            if worker:
+                worker.enqueue_state(player)
 
     async def _chat(self, content):
         message = content.get('message')
@@ -293,108 +452,183 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
             return
         message = message.strip()
         if not message or len(message) > MAX_CHAT_LENGTH:
-            await self._send_error(
-                f'Chat messages must be 1 to {MAX_CHAT_LENGTH} characters.'
-            )
+            await self._send_error(f'Chat messages must be 1 to {MAX_CHAT_LENGTH} characters.')
             return
-        await self.channel_layer.group_send(
-            ROOM_GROUP,
-            {
-                'type': 'chat.message',
-                'name': self.player['name'],
+
+        now = time.monotonic()
+        while self.chat_times and now - self.chat_times[0] >= CHAT_RATE_WINDOW_SECONDS:
+            self.chat_times.popleft()
+        if len(self.chat_times) >= MAX_CHAT_MESSAGES_PER_WINDOW:
+            await self._rate_limit_error('Chat rate limit reached. Please wait before sending another message.')
+            return
+
+        async with get_state_lock():
+            player = self._active_player_locked()
+            if not player:
+                return
+            player.last_activity = now
+            self.chat_times.append(now)
+            self.room.sequence += 1
+            self._broadcast_locked(self.room, {
+                'type': 'chat',
+                'player_id': player.player_id,
+                'name': player.name,
                 'message': message,
-            },
-        )
+                'sequence': self.room.sequence,
+                'server_time_ms': int(time.time() * 1000),
+            })
 
     async def _heartbeat(self):
-        while True:
-            await asyncio.sleep(HEARTBEAT_SECONDS)
-            if (
-                time.monotonic() - self.last_client_heartbeat
-                >= CLIENT_HEARTBEAT_TIMEOUT_SECONDS
-            ):
-                if await self._release_player():
-                    await self._broadcast_player_left(self.player_id)
-                await self.close(code=1011)
+        now = time.monotonic()
+        async with get_state_lock():
+            player = self._active_player_locked()
+            if not player:
+                return
+            player.last_activity = now
+            worker = get_persistence_worker()
+            if worker:
+                worker.enqueue_state(player)
+
+    async def _watch_heartbeat(self):
+        try:
+            while self.joined:
+                await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+                player = self.player
+                if player and time.monotonic() - player.last_activity >= PLAYER_TIMEOUT_SECONDS:
+                    await self._cleanup(preserve_for_reconnect=True)
+                    await self.close(code=4000)
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def _leave(self):
+        async with get_state_lock():
+            if not self._active_player_locked():
+                return
+        # Serialize the acknowledgement with the normal outbound writer.
+        async with self.send_lock:
+            await self.send_json({'type': 'leave_ack', 'session_id': self.session_id})
+        self.graceful_leave = True
+        await self._cleanup()
+        await self.close(code=1000)
+
+    async def _cleanup(self, preserve_for_reconnect=False):
+        async with get_state_lock():
+            if self.cleaned:
+                return
+            self.cleaned = True
+            if self.pending_reserved:
+                pending_connections.discard(self.channel_name)
+                self.pending_reserved = False
+
+            if not self.joined or not self.room or not self.player:
                 return
 
-            expires_at = _now_ms() + PLAYER_LEASE_SECONDS * 1000
-            if settings.REDIS_URL:
-                client = await _redis()
-                expired, renewed = await client.eval(
-                    HEARTBEAT_SCRIPT,
-                    2,
-                    ROOM_MEMBERS_KEY,
-                    ROOM_PLAYERS_KEY,
-                    _now_ms(),
-                    self.player_id,
-                    expires_at,
-                )
-            else:
-                with _local_players_lock:
-                    players = _local_players.get(ROOM_GROUP, {})
-                    now = time.monotonic()
-                    expired = [
-                        player_id for player_id, (deadline, _) in players.items()
-                        if deadline <= now
-                    ]
-                    for player_id in expired:
-                        del players[player_id]
-                    current = players.get(self.player_id)
-                    if current is None:
-                        renewed = 0
-                    else:
-                        players[self.player_id] = (
-                            time.monotonic() + PLAYER_LEASE_SECONDS,
-                            current[1],
-                        )
-                        renewed = 1
-            for player_id in expired:
-                await self._broadcast_player_left(player_id)
-            if not renewed:
-                await self.close(code=1011)
+            room = self.room
+            player = room.players.get(self.player.player_id)
+            room.connections.pop(self.channel_name, None)
+            self.joined = False
+            if not player or player.session_id != self.session_id:
                 return
 
-    async def _release_player(self):
-        if settings.REDIS_URL:
-            client = await _redis()
-            return await client.eval(
-                RELEASE_PLAYER_SCRIPT,
-                2,
-                ROOM_MEMBERS_KEY,
-                ROOM_PLAYERS_KEY,
-                self.player_id,
-            )
-        else:
-            with _local_players_lock:
-                return _local_players.get(ROOM_GROUP, {}).pop(
-                    self.player_id,
-                    None,
-                ) is not None
+            room.players.pop(player.player_id, None)
+            current_session = user_sessions.get(player.user_id)
+            if current_session and current_session['player'].session_id == self.session_id:
+                user_sessions.pop(player.user_id, None)
+            room.sequence += 1
+            self._broadcast_locked(room, {
+                'type': 'player_left',
+                'player_id': player.player_id,
+                'sequence': room.sequence,
+                'server_time_ms': int(time.time() * 1000),
+            })
+            worker = get_persistence_worker()
+            if worker:
+                worker.enqueue_delete(player)
+            if preserve_for_reconnect:
+                now = time.monotonic()
+                for user_id, reservation in list(reconnect_reservations.items()):
+                    if reservation['expires_at'] <= now:
+                        reconnect_reservations.pop(user_id, None)
+                reconnect_reservations[player.user_id] = {
+                    'player': player,
+                    'expires_at': now + RECONNECT_GRACE_SECONDS,
+                }
+                if len(reconnect_reservations) > MAX_RECONNECT_RESERVATIONS:
+                    oldest_user_id = next(iter(reconnect_reservations))
+                    if oldest_user_id != player.user_id:
+                        reconnect_reservations.pop(oldest_user_id, None)
+            if not room.players:
+                rooms.pop(room.room_id, None)
 
-    async def _broadcast_player_left(self, player_id):
-        await self.channel_layer.group_send(
-            ROOM_GROUP,
-            {'type': 'player.left', 'player_id': player_id},
-        )
+    async def disconnect(self, close_code):
+        for task in (self.join_timeout_task, self.heartbeat_task):
+            if task and task is not asyncio.current_task():
+                task.cancel()
+        await self._cleanup(preserve_for_reconnect=not self.graceful_leave)
+        if self.sender_task and self.sender_task is not asyncio.current_task():
+            self.sender_task.cancel()
+
+    async def _join_timeout(self):
+        try:
+            await asyncio.sleep(JOIN_TIMEOUT_SECONDS)
+            if not self.joined:
+                await self._send_error('Join request timed out.')
+                await self.close(code=4400)
+        except asyncio.CancelledError:
+            raise
+
+    async def _send_loop(self):
+        try:
+            while True:
+                message = await self.outbound.get()
+                async with self.send_lock:
+                    await self.send_json(message)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug('WebSocket sender stopped after a connection error.', exc_info=True)
+            if not self.close_scheduled:
+                self.close_scheduled = True
+                asyncio.create_task(self.close(code=1011))
+
+    def enqueue(self, message):
+        if not self.outbound.put(message):
+            if not self.close_scheduled:
+                self.close_scheduled = True
+                from . import network
+                network.slow_client_count += 1
+                asyncio.create_task(self.close(code=1013))
+
+    @staticmethod
+    def _broadcast_locked(room, message, exclude=None):
+        for consumer in tuple(room.connections.values()):
+            if consumer is not exclude:
+                consumer.enqueue(message)
+
+    def _active_player_locked(self):
+        if not self.joined or not self.room or not self.player:
+            return None
+        current = self.room.players.get(self.player.player_id)
+        if current is None or current.session_id != self.session_id:
+            return None
+        return current
 
     async def _send_error(self, message):
-        await self.send_json({'type': 'error', 'message': message})
+        self.enqueue({'type': 'error', 'message': message})
 
-    async def player_joined(self, event):
-        if event['player']['id'] != self.player_id:
-            await self.send_json({'type': 'player_joined', 'player': event['player']})
+    async def _rate_limit_error(self, message):
+        now = time.monotonic()
+        if now - self.last_rate_error_at >= 1:
+            self.last_rate_error_at = now
+            await self._send_error(message)
 
-    async def player_left(self, event):
-        await self.send_json({'type': 'player_left', 'player_id': event['player_id']})
-
-    async def player_moved(self, event):
-        if event['player']['id'] != self.player_id:
-            await self.send_json({'type': 'player_moved', 'player': event['player']})
-
-    async def chat_message(self, event):
-        await self.send_json({
-            'type': 'chat',
-            'name': event['name'],
-            'message': event['message'],
-        })
+    def _allow_message(self):
+        now = time.monotonic()
+        while self.message_times and now - self.message_times[0] >= MESSAGE_RATE_WINDOW_SECONDS:
+            self.message_times.popleft()
+        if len(self.message_times) >= MESSAGE_RATE_LIMIT:
+            asyncio.create_task(self._rate_limit_error('Too many messages. Slow down.'))
+            return False
+        self.message_times.append(now)
+        return True
