@@ -733,11 +733,28 @@ body:has(.login-layout) {
 
 @media (max-width: 760px) {
     .game-room-header {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        align-items: center;
+        gap: 8px;
         padding: 14px 18px;
     }
 
     .game-room-header h1 {
+        grid-column: 1 / -1;
+        justify-self: center;
         font-size: 24px;
+    }
+
+    .game-room-header .game-menu-button {
+        min-width: 0;
+        padding: 9px 5px;
+        font-size: 14px;
+    }
+
+    .game-room-header .menu-button {
+        width: 100%;
+        height: 64px;
     }
 
     .game-room {
@@ -1032,21 +1049,8 @@ body:has(.login-layout) {
 @media (prefers-reduced-motion: reduce) {
     .loading-acorn,
     .loading-progress {
-    width: 0%;
-    height: 100%;
-    background: linear-gradient(90deg, #c47b3a, #ffcc80);
-    border-radius: 20px;
-    animation: loading-fill 20s linear forwards;
-}
-
-@keyframes loading-fill {
-    from {
-        width: 0%;
+        animation: none;
     }
-    to {
-        width: 100%;
-    }
-}
 
     #loading-screen {
         transition: none;

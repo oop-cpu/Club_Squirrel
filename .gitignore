@@ -13,3 +13,5 @@ media/
 .vscode/
 .idea/
 .DS_Store
+
+*.sh
