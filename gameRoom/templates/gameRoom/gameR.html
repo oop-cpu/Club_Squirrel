@@ -9,6 +9,13 @@
     <link rel="stylesheet" href="{% static 'css/style.css' %}">
 </head>
 <body class="game-room-body">
+    <!-- Forest background ambience -->
+    <audio id="forest-audio" loop preload="none">
+        <source
+            src="{% static 'audio/forest-ambience.wav' %}"
+            type="audio/wav"
+        >
+    </audio>
     <!-- Game loading screen -->
     <div id="loading-screen" role="status" aria-live="polite">
         <div class="loading-content">
@@ -31,11 +38,89 @@
     </div>
     <header class="site-header game-room-header">
         <h1>Club Squirrel</h1>
-        <a href="{% url 'home:index' %}" class="menu-button">
+
+        <button type="button" id="open-game-menu" class="game-menu-button">
+            ☰ Menu
+        </button>
+        <button type="button" id="toggle-audio" class="game-menu-button">
+            Enable Audio
+        </button>
+
+        <a href="{% url 'home:index' %}" class="menu-button leave-room-link">
             <img class="button-acorn" src="{% static 'images/good_acorn.png' %}" alt="">
             <span>Home</span>
         </a>
     </header>
+    
+    <!-- In-game menu -->
+    <dialog id="game-menu" class="game-menu">
+        <div class="game-menu-content">
+
+            <img
+                src="{% static 'images/good_acorn.png' %}"
+                class="game-menu-acorn"
+                alt=""
+            >
+
+            <h2>Club Squirrel</h2>
+            <p>Game Menu</p>
+
+            <button type="button" id="resume-game">
+                Resume Game
+            </button>
+
+            <button type="button" id="open-game-settings">
+                Settings
+            </button>
+
+            <a href="{% url 'home:help' %}">
+                How to Play
+            </a>
+
+            <a href="{% url 'home:index' %}" class="leave-room-link">
+                Return Home
+            </a>
+
+        </div>
+    </dialog>
+    <!-- In-game settings panel -->
+    <dialog id="game-settings" class="game-menu">
+
+        <img src="{% static 'images/good_acorn.png' %}"
+            alt="Acorn" width="60">
+
+        <h2>Game Settings</h2>
+
+        <div class="game-settings-group">
+            <label for="game-music-volume">Music Volume</label>
+
+            <input type="range" id="game-music-volume"
+                min="0" max="100" value="50">
+
+            <span id="game-music-value">50%</span>
+        </div>
+
+        <div class="game-settings-group">
+            <label for="game-sound-volume">Sound Effects</label>
+
+            <input type="range" id="game-sound-volume"
+                min="0" max="100" value="50">
+
+            <span id="game-sound-value">50%</span>
+        </div>
+
+        <div class="game-settings-group">
+            <label for="game-mute-audio">
+                <input type="checkbox" id="game-mute-audio">
+                Mute All Sounds
+            </label>
+        </div>
+
+        <button type="button" id="close-game-settings">
+            Back to Menu
+        </button>
+
+    </dialog>
 
     <main class="game-room">
         <section class="game-panel" aria-labelledby="room-title">
@@ -43,9 +128,24 @@
                 <h2 id="room-title">Game Room</h2>
                 <p id="connection-status" role="status" aria-live="polite">Connecting...</p>
             </div>
-            <p class="room-instructions">Use WASD, the arrow keys, or the touch controls to move. Up to five players can join.</p>
+            <p class="room-instructions">Use WASD, the arrow keys, or the touch controls to move. The room supports up to 100 players.</p>
+            <!-- Player customization -->
+            <div class="avatar-customization">
+                <label for="avatar-select">Customize Your Squirrel:</label>
+
+                <select id="avatar-select">
+                    <option value="classic">Classic Squirrel</option>
+                    <option value="golden">Golden Squirrel</option>
+                    <option value="forest">Forest Squirrel</option>
+                    <option value="shadow">Shadow Squirrel</option>
+                </select>
+            </div>
             <div id="play-area" class="play-area" tabindex="0" aria-label="Game area. Focus here and use WASD or arrow keys to move.">
-                <div id="players" class="players"></div>
+                <div
+                    id="players"
+                    class="players"
+                    data-avatar-src="{% static 'images/squirrelwithsword.png' %}"
+                ></div>
             </div>
             <div class="touch-controls" role="group" aria-label="Movement controls">
                 <button type="button" class="touch-control touch-up" data-direction="up" aria-label="Move up">▲</button>
@@ -70,278 +170,7 @@
     </main>
 
     {{ request.user.get_username|json_script:"room-username" }}
-    <script>
-        (() => {
-            const status = document.getElementById('connection-status');
-            const loadingScreen = document.getElementById('loading-screen');
-            const loadingStart = Date.now();
-            const minimumLoadingTime = 3000;
-
-            function hideLoadingScreen() {
-                const elapsed = Date.now() - loadingStart;
-                const remaining = Math.max(0, minimumLoadingTime - elapsed);
-
-                setTimeout(() => {
-                    loadingScreen.classList.add('hidden');
-                }, remaining);
-            }
-
-            // Prevent the loading screen from getting stuck
-            setTimeout(hideLoadingScreen, 60000);
-            const roomMessage = document.getElementById('room-message');
-            const playArea = document.getElementById('play-area');
-            const playersElement = document.getElementById('players');
-            const chatMessages = document.getElementById('chat-messages');
-            const chatForm = document.getElementById('chat-form');
-            const chatInput = document.getElementById('chat-input');
-            const chatSend = document.getElementById('chat-send');
-            const touchControls = document.querySelector('.touch-controls');
-            const username = JSON.parse(document.getElementById('room-username').textContent);
-            const players = new Map();
-            let ownPlayerId = null;
-            let socketReady = false;
-            let x = 50;
-            let y = 50;
-            let lastMoveSentAt = 0;
-            let moveSendTimer = null;
-            let heldMoveTimer = null;
-            let clientHeartbeatTimer = null;
-            const moveSendInterval = 100;
-            const clientHeartbeatInterval = 25000;
-
-            const socketScheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            const socket = new WebSocket(`${socketScheme}//${window.location.host}/ws/room/`);
-
-            function sendMove() {
-                if (!socketReady || ownPlayerId === null) {
-                    return;
-                }
-                const elapsed = performance.now() - lastMoveSentAt;
-                if (elapsed >= moveSendInterval) {
-                    if (moveSendTimer !== null) {
-                        clearTimeout(moveSendTimer);
-                        moveSendTimer = null;
-                    }
-                    socket.send(JSON.stringify({type: 'move', x, y}));
-                    lastMoveSentAt = performance.now();
-                } else if (moveSendTimer === null) {
-                    moveSendTimer = window.setTimeout(() => {
-                        moveSendTimer = null;
-                        sendMove();
-                    }, moveSendInterval - elapsed);
-                }
-            }
-
-            function movePlayer(dx, dy) {
-                if (!socketReady || ownPlayerId === null) {
-                    return;
-                }
-                x = Math.max(0, Math.min(100, x + dx));
-                y = Math.max(0, Math.min(100, y + dy));
-                renderPlayer({id: ownPlayerId, name: username, x, y});
-                sendMove();
-            }
-
-            function stopHeldMove() {
-                if (heldMoveTimer !== null) {
-                    clearInterval(heldMoveTimer);
-                    heldMoveTimer = null;
-                }
-            }
-
-            function setConnectionState(message, connected = false) {
-                status.textContent = message;
-                socketReady = connected;
-                chatSend.disabled = !connected;
-
-                if (!connected) {
-                    hideLoadingScreen();
-                }
-            }
-
-            function renderPlayer(player) {
-                let element = players.get(player.id);
-                if (!element) {
-                    element = document.createElement('div');
-                    element.className = 'player-name';
-                    element.dataset.playerId = player.id;
-                    element.setAttribute('aria-label', `${player.name}${player.id === ownPlayerId ? ', you' : ''}`);
-                    playersElement.appendChild(element);
-                    players.set(player.id, element);
-                }
-                element.textContent = player.id === ownPlayerId ? `${player.name} (you)` : player.name;
-                element.style.left = `${player.x}%`;
-                element.style.top = `${player.y}%`;
-                element.classList.toggle('is-self', player.id === ownPlayerId);
-                element.setAttribute('aria-label', `${player.name}${player.id === ownPlayerId ? ', you' : ''}`);
-            }
-
-            function removePlayer(playerId) {
-                const element = players.get(playerId);
-                if (element) {
-                    element.remove();
-                    players.delete(playerId);
-                }
-            }
-
-            function addChatMessage(name, message) {
-                const item = document.createElement('li');
-                const sender = document.createElement('strong');
-                sender.textContent = `${name}: `;
-                item.append(sender, document.createTextNode(message));
-                chatMessages.appendChild(item);
-                while (chatMessages.children.length > 100) {
-                    chatMessages.firstElementChild.remove();
-                }
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-            }
-
-            socket.addEventListener('open', () => {
-                setConnectionState('Connected', true);
-                playArea.focus();
-                clientHeartbeatTimer = window.setInterval(() => {
-                    if (socket.readyState === WebSocket.OPEN) {
-                        socket.send(JSON.stringify({type: 'heartbeat'}));
-                    }
-                }, clientHeartbeatInterval);
-            });
-
-            socket.addEventListener('message', (event) => {
-                let data;
-                try {
-                    data = JSON.parse(event.data);
-                } catch {
-                    roomMessage.textContent = 'Received an invalid room update.';
-                    return;
-                }
-
-                if (data.type === 'players') {
-                    players.clear();
-                    playersElement.replaceChildren();
-                    ownPlayerId = data.self_id;
-                    const ownPlayer = data.players.find((player) => player.id === ownPlayerId);
-                    if (ownPlayer) {
-                        x = ownPlayer.x;
-                        y = ownPlayer.y;
-                    }
-                    data.players.forEach(renderPlayer);
-                    hideLoadingScreen();
-                } else if (data.type === 'player_joined' || data.type === 'player_moved') {
-                    renderPlayer(data.player);
-                } else if (data.type === 'player_left') {
-                    removePlayer(data.player_id);
-                } else if (data.type === 'chat') {
-                    addChatMessage(data.name, data.message);
-                } else if (data.type === 'error') {
-                    roomMessage.textContent = data.message;
-                }
-            });
-
-            socket.addEventListener('close', (event) => {
-                if (clientHeartbeatTimer !== null) {
-                    clearInterval(clientHeartbeatTimer);
-                    clientHeartbeatTimer = null;
-                }
-                if (event.code === 4401) {
-                    setConnectionState('Log in to join the room.');
-                } else if (event.code === 4429) {
-                    setConnectionState('Room full (5 players maximum).');
-                } else {
-                    setConnectionState('Disconnected from the room.');
-                }
-            });
-
-            socket.addEventListener('error', () => {
-                setConnectionState('Could not connect to the room.');
-            });
-
-            window.addEventListener('pagehide', () => {
-                if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-                    socket.close(1000, 'Leaving room');
-                }
-            });
-
-            playArea.addEventListener('click', () => playArea.focus());
-            touchControls.addEventListener('pointerdown', (event) => {
-                const button = event.target.closest('[data-direction]');
-                if (!button) {
-                    return;
-                }
-                const directions = {
-                    up: [0, -2],
-                    down: [0, 2],
-                    left: [-2, 0],
-                    right: [2, 0],
-                };
-                const direction = directions[button.dataset.direction];
-                if (direction) {
-                    event.preventDefault();
-                    stopHeldMove();
-                    button.setPointerCapture(event.pointerId);
-                    movePlayer(...direction);
-                    heldMoveTimer = window.setInterval(() => {
-                        movePlayer(...direction);
-                    }, 140);
-                }
-            });
-            touchControls.addEventListener('pointerup', stopHeldMove);
-            touchControls.addEventListener('pointercancel', stopHeldMove);
-            touchControls.addEventListener('lostpointercapture', stopHeldMove);
-            window.addEventListener('blur', stopHeldMove);
-            touchControls.addEventListener('click', (event) => {
-                if (event.detail !== 0) {
-                    return;
-                }
-                const button = event.target.closest('[data-direction]');
-                if (!button) {
-                    return;
-                }
-                const directions = {
-                    up: [0, -2],
-                    down: [0, 2],
-                    left: [-2, 0],
-                    right: [2, 0],
-                };
-                const direction = directions[button.dataset.direction];
-                if (direction) {
-                    movePlayer(...direction);
-                }
-            });
-
-            playArea.addEventListener('keydown', (event) => {
-                const directions = {
-                    ArrowUp: [0, -2],
-                    w: [0, -2],
-                    W: [0, -2],
-                    ArrowDown: [0, 2],
-                    s: [0, 2],
-                    S: [0, 2],
-                    ArrowLeft: [-2, 0],
-                    a: [-2, 0],
-                    A: [-2, 0],
-                    ArrowRight: [2, 0],
-                    d: [2, 0],
-                    D: [2, 0],
-                };
-                const direction = directions[event.key];
-                if (!direction || !socketReady || ownPlayerId === null) {
-                    return;
-                }
-                event.preventDefault();
-                movePlayer(...direction);
-            });
-
-            chatForm.addEventListener('submit', (event) => {
-                event.preventDefault();
-                const message = chatInput.value.trim();
-                if (!message || !socketReady || message.length > 300) {
-                    return;
-                }
-                socket.send(JSON.stringify({type: 'chat', message}));
-                chatInput.value = '';
-                roomMessage.textContent = '';
-            });
-        })();
-    </script>
+    <script src="{% static 'js/sound-effects.js' %}"></script>
+    <script src="{% static 'js/game-room.js' %}"></script>
 </body>
 </html>
