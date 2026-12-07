@@ -1,29 +1,20 @@
 import asyncio
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from channels.testing import WebsocketCommunicator
-from django.contrib.auth.models import AnonymousUser
 from django.test import SimpleTestCase, override_settings
-from django.test import RequestFactory
 
-from .consumers import (
-    MAX_PLAYERS,
-    ROOM_GROUP,
-    GameRoomConsumer,
-    _admit_local_player,
-    _local_players,
-    _local_players_lock,
-)
-from .views import play
+from . import network
+from .consumers import GameRoomConsumer
 
 
-def authenticated_room_app(username):
+def authenticated_room_app(username, user_id):
     consumer = GameRoomConsumer.as_asgi()
 
     async def app(scope, receive, send):
         scope['user'] = SimpleNamespace(
+            pk=user_id,
             is_authenticated=True,
             get_username=lambda: username,
         )
@@ -33,274 +24,340 @@ def authenticated_room_app(username):
 
 
 @override_settings(REDIS_URL=None)
-class RoomCapacityTests(SimpleTestCase):
-    async def _reset_local_players(self):
-        with _local_players_lock:
-            _local_players.pop(ROOM_GROUP, None)
+class GameRoomNetworkTests(SimpleTestCase):
+    def setUp(self):
+        network.reset_state_for_tests()
 
-    async def test_room_rejects_players_over_limit(self):
-        await self._reset_local_players()
-        for player_number in range(MAX_PLAYERS):
-            player = {'id': str(player_number), 'name': f'player-{player_number}'}
-            admitted, _, _ = await _admit_local_player(player['id'], player)
-            self.assertTrue(admitted)
-
-        admitted, _, _ = await _admit_local_player('sixth-player', {
-            'id': 'sixth-player',
-            'name': 'player-6',
+    async def _connect_and_join(self, username='player', user_id='1', room_id='forest', name=None):
+        communicator = WebsocketCommunicator(
+            authenticated_room_app(username, user_id),
+            '/ws/room/',
+        )
+        connected, _ = await communicator.connect()
+        self.assertTrue(connected)
+        await communicator.send_json_to({
+            'type': 'join',
+            'room_id': room_id,
+            'display_name': name or username,
         })
+        joined = await communicator.receive_json_from()
+        self.assertEqual(joined['type'], 'joined')
+        return communicator, joined
 
-        self.assertFalse(admitted)
-
-    async def test_sixth_connection_is_rejected(self):
-        await self._reset_local_players()
-        communicators = []
+    async def test_join_assigns_identity_spawn_and_versioned_snapshot(self):
+        communicator, joined = await self._connect_and_join(name='Forest Fox')
         try:
-            for player_number in range(MAX_PLAYERS):
-                communicator = WebsocketCommunicator(
-                    authenticated_room_app(f'player-{player_number}'),
-                    '/ws/room/',
-                )
-                connected, _ = await communicator.connect()
-                self.assertTrue(connected)
-                await communicator.receive_json_from()
-                communicators.append(communicator)
+            self.assertTrue(joined['self_id'])
+            self.assertTrue(joined['session_id'])
+            self.assertEqual(joined['room_id'], 'forest')
+            self.assertEqual(joined['sequence'], 1)
+            self.assertEqual(joined['players'], [{
+                'id': joined['self_id'],
+                'name': 'Forest Fox',
+                'avatar': 'classic',
+                'x': 5.0,
+                'y': 5.0,
+            }])
+        finally:
+            await communicator.disconnect()
 
-            sixth = WebsocketCommunicator(
-                authenticated_room_app('player-6'),
+    async def test_one_hundred_concurrent_joins_get_unique_state(self):
+        communicators = []
+
+        async def connect_player(player_number):
+            communicator = WebsocketCommunicator(
+                authenticated_room_app(f'player-{player_number}', str(player_number)),
                 '/ws/room/',
             )
-            connected, close_code = await sixth.connect()
-            self.assertFalse(connected)
-            self.assertEqual(close_code, 4429)
+            communicators.append(communicator)
+            self.assertTrue((await communicator.connect())[0])
+            await communicator.send_json_to({
+                'type': 'join',
+                'room_id': 'forest',
+                'display_name': f'player-{player_number}',
+            })
+            return await communicator.receive_json_from()
+
+        try:
+            snapshots = await asyncio.gather(*(
+                connect_player(player_number) for player_number in range(100)
+            ))
+            self.assertTrue(all(snapshot['type'] == 'joined' for snapshot in snapshots))
+            room = network.rooms['forest']
+            self.assertEqual(len(room.players), 100)
+            self.assertEqual(len({player.player_id for player in room.players.values()}), 100)
+            self.assertEqual(len({(player.x, player.y) for player in room.players.values()}), 100)
+
+            overflow = WebsocketCommunicator(
+                authenticated_room_app('overflow', 'overflow'),
+                '/ws/room/',
+            )
+            communicators.append(overflow)
+            self.assertTrue((await overflow.connect())[0])
+            await overflow.send_json_to({
+                'type': 'join',
+                'room_id': 'forest',
+                'display_name': 'overflow',
+            })
+            rejected = await overflow.receive_output()
+            self.assertEqual(rejected['type'], 'websocket.close')
+            self.assertEqual(rejected['code'], 4429)
         finally:
-            for communicator in communicators:
-                await communicator.disconnect()
+            await asyncio.gather(*(
+                communicator.disconnect()
+                for communicator in communicators
+                if not communicator.future.done()
+            ), return_exceptions=True)
 
-
-@override_settings(REDIS_URL=None)
-class RoomMessageTests(SimpleTestCase):
-    async def _reset_local_players(self):
-        with _local_players_lock:
-            _local_players.pop(ROOM_GROUP, None)
-
-    async def test_players_receive_movement_and_chat(self):
-        await self._reset_local_players()
-        first = WebsocketCommunicator(
-            authenticated_room_app('first'),
-            '/ws/room/',
-        )
-        second = WebsocketCommunicator(
-            authenticated_room_app('second'),
+    async def test_client_cannot_submit_identity_or_position_in_join(self):
+        communicator = WebsocketCommunicator(
+            authenticated_room_app('player', '1'),
             '/ws/room/',
         )
         try:
-            self.assertTrue((await first.connect())[0])
-            first_initial = await first.receive_json_from()
-            self.assertTrue((await second.connect())[0])
-            second_initial = await second.receive_json_from()
-            first_join = await first.receive_json_from()
-            self.assertEqual(first_initial['self_id'], first_initial['players'][-1]['id'])
-            self.assertEqual(second_initial['self_id'], second_initial['players'][-1]['id'])
-            self.assertEqual(first_join['type'], 'player_joined')
+            self.assertTrue((await communicator.connect())[0])
+            await communicator.send_json_to({
+                'type': 'join',
+                'room_id': 'forest',
+                'display_name': 'player',
+                'player_id': 'forged',
+                'x': 100,
+                'y': 100,
+            })
+            error = await communicator.receive_json_from()
+            self.assertEqual(error['type'], 'error')
+            self.assertEqual(network.rooms, {})
+        finally:
+            await communicator.disconnect()
 
-            await first.send_json_to({'type': 'move', 'x': 25, 'y': 70})
-            movement = await second.receive_json_from()
-            self.assertEqual(movement['type'], 'player_moved')
-            self.assertEqual((movement['player']['x'], movement['player']['y']), (25, 70))
+    async def test_movement_uses_server_calculated_coordinates_and_sequence(self):
+        communicator, joined = await self._connect_and_join()
+        try:
+            await communicator.send_json_to({
+                'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1,
+            })
+            update = await communicator.receive_json_from()
+            self.assertEqual(update['type'], 'player_moved')
+            self.assertEqual(update['player']['x'], 6.0)
+            self.assertEqual(update['player']['y'], 5.0)
+            self.assertEqual(update['input_sequence'], 1)
+            self.assertGreater(update['sequence'], joined['sequence'])
 
-            await first.send_json_to({'type': 'chat', 'message': 'Hello!'})
-            self.assertEqual((await first.receive_json_from())['type'], 'chat')
-            chat = await second.receive_json_from()
+            await communicator.send_json_to({
+                'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1,
+            })
+            error = await communicator.receive_json_from()
+            self.assertEqual(error['type'], 'error')
+            self.assertIn('stale', error['message'])
+        finally:
+            await communicator.disconnect()
+
+    async def test_client_supplied_coordinates_are_rejected(self):
+        communicator, _ = await self._connect_and_join()
+        try:
+            await communicator.send_json_to({
+                'type': 'move', 'x': 100, 'y': 100, 'sequence': 1,
+            })
+            error = await communicator.receive_json_from()
+            self.assertEqual(error['type'], 'error')
+            self.assertIn('fields', error['message'])
+            player = network.rooms['forest'].players[next(iter(network.rooms['forest'].players))]
+            self.assertEqual((player.x, player.y), (5.0, 5.0))
+        finally:
+            await communicator.disconnect()
+
+    async def test_room_membership_is_isolated_and_events_are_sequenced(self):
+        first, first_joined = await self._connect_and_join('first', '1', 'forest')
+        second, second_joined = await self._connect_and_join('second', '2', 'oak')
+        try:
+            self.assertNotEqual(first_joined['room_id'], second_joined['room_id'])
+            self.assertEqual(len(first_joined['players']), 1)
+            self.assertEqual(len(second_joined['players']), 1)
+
+            await first.send_json_to({'type': 'chat', 'message': 'hello'})
+            chat = await first.receive_json_from()
             self.assertEqual(chat['type'], 'chat')
-            self.assertEqual(chat['message'], 'Hello!')
-
-            await first.disconnect()
-            departure = await second.receive_json_from()
-            self.assertEqual(departure, {
-                'type': 'player_left',
-                'player_id': first_initial['self_id'],
-            })
+            self.assertEqual(chat['player_id'], first_joined['self_id'])
+            self.assertEqual(chat['name'], 'first')
+            self.assertGreater(chat['sequence'], first_joined['sequence'])
         finally:
+            await first.disconnect()
             await second.disconnect()
 
-    async def test_rapid_movement_updates_are_rate_limited(self):
-        await self._reset_local_players()
-        first = WebsocketCommunicator(
-            authenticated_room_app('first'),
-            '/ws/room/',
-        )
-        second = WebsocketCommunicator(
-            authenticated_room_app('second'),
-            '/ws/room/',
-        )
+    async def test_reconnect_replaces_session_and_old_disconnect_is_harmless(self):
+        old, old_joined = await self._connect_and_join('same-user', 'account-1')
+        peer, _ = await self._connect_and_join('peer', 'account-2')
+        initial_join_event = await old.receive_json_from()
+        new, new_joined = await self._connect_and_join('same-user', 'account-1')
         try:
-            self.assertTrue((await first.connect())[0])
-            first_initial = await first.receive_json_from()
-            self.assertTrue((await second.connect())[0])
-            await second.receive_json_from()
-            await first.receive_json_from()
+            update = await peer.receive_json_from()
+            self.assertEqual(old_joined['self_id'], new_joined['self_id'])
+            self.assertNotEqual(old_joined['session_id'], new_joined['session_id'])
+            self.assertEqual(len(new_joined['players']), 2)
+            self.assertEqual(initial_join_event['type'], 'player_joined')
+            self.assertEqual(update['type'], 'player_updated')
+            self.assertEqual(update['player']['id'], new_joined['self_id'])
 
-            with patch('gameRoom.consumers.MOVE_INTERVAL_SECONDS', 10):
-                await first.send_json_to({'type': 'move', 'x': 52, 'y': 50})
-                movement = await second.receive_json_from()
-                self.assertEqual(movement['type'], 'player_moved')
-
-                await first.send_json_to({'type': 'move', 'x': 54, 'y': 50})
-                with _local_players_lock:
-                    player = _local_players[ROOM_GROUP][first_initial['self_id']][1]
-                self.assertEqual(player['x'], 52)
+            # The peer sees only the new player session; an old disconnect
+            # cannot remove the replacement session.
+            await old.disconnect()
+            self.assertIn(new_joined['self_id'], network.rooms['forest'].players)
+            self.assertEqual(
+                network.rooms['forest'].players[new_joined['self_id']].session_id,
+                new_joined['session_id'],
+            )
         finally:
-            await first.disconnect()
-            await second.disconnect()
+            if not old.future.done():
+                await old.disconnect()
+            await new.disconnect()
+            await peer.disconnect()
 
-    @override_settings(
-        REDIS_URL='redis://localhost:6379',
-        CHANNEL_LAYERS={
-            'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'},
-        },
-    )
-    async def test_redis_movement_lease_uses_epoch_milliseconds(self):
-        class FakeRedis:
-            def __init__(self):
-                self.calls = []
+    async def test_recent_disconnect_reconnect_restores_position_with_new_session(self):
+        old, old_joined = await self._connect_and_join('same-user', 'account-1')
+        try:
+            await old.send_json_to({'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1})
+            movement = await old.receive_json_from()
+            self.assertEqual(movement['type'], 'player_moved')
+            original_position = (movement['player']['x'], movement['player']['y'])
+            await old.disconnect()
 
-            async def eval(self, *args):
-                self.calls.append(args)
-                if len(self.calls) <= 2:
-                    return [1, [], []]
-                return 1
-
-        fake_redis = FakeRedis()
-
-        async def get_fake_redis():
-            return fake_redis
-
-        first = WebsocketCommunicator(
-            authenticated_room_app('first'),
-            '/ws/room/',
-        )
-        second = WebsocketCommunicator(
-            authenticated_room_app('second'),
-            '/ws/room/',
-        )
-        with patch('gameRoom.consumers._redis', get_fake_redis):
+            new, new_joined = await self._connect_and_join('same-user', 'account-1')
             try:
-                self.assertTrue((await first.connect())[0])
-                await first.receive_json_from()
-                self.assertTrue((await second.connect())[0])
-                await second.receive_json_from()
-                await first.receive_json_from()
-                await first.send_json_to({'type': 'move', 'x': 52, 'y': 50})
-                self.assertEqual(
-                    (await second.receive_json_from())['type'],
-                    'player_moved',
+                restored = next(
+                    player for player in new_joined['players']
+                    if player['id'] == old_joined['self_id']
                 )
-
-                movement_expiry = fake_redis.calls[2][-1]
-                expected_expiry = int(time.time() * 1000) + 90_000
-                self.assertGreaterEqual(movement_expiry, expected_expiry - 1_000)
-                self.assertLessEqual(movement_expiry, expected_expiry + 1_000)
+                self.assertEqual(new_joined['self_id'], old_joined['self_id'])
+                self.assertNotEqual(new_joined['session_id'], old_joined['session_id'])
+                self.assertEqual((restored['x'], restored['y']), original_position)
             finally:
-                await first.disconnect()
-                await second.disconnect()
-
-
-@override_settings(REDIS_URL=None)
-class RoomPresenceTests(SimpleTestCase):
-    async def _reset_local_players(self):
-        with _local_players_lock:
-            _local_players.pop(ROOM_GROUP, None)
-
-    async def test_expired_player_is_removed_from_other_clients(self):
-        await self._reset_local_players()
-        first = WebsocketCommunicator(
-            authenticated_room_app('first'),
-            '/ws/room/',
-        )
-        second = WebsocketCommunicator(
-            authenticated_room_app('second'),
-            '/ws/room/',
-        )
-        third = WebsocketCommunicator(
-            authenticated_room_app('third'),
-            '/ws/room/',
-        )
-        communicators = (first, second, third)
-        try:
-            self.assertTrue((await first.connect())[0])
-            first_initial = await first.receive_json_from()
-            self.assertTrue((await second.connect())[0])
-            await second.receive_json_from()
-            await first.receive_json_from()
-
-            with _local_players_lock:
-                _local_players[ROOM_GROUP][first_initial['self_id']] = (
-                    time.monotonic() - 1,
-                    {'id': first_initial['self_id'], 'name': 'first'},
-                )
-
-            self.assertTrue((await third.connect())[0])
-            await third.receive_json_from()
-            departure = await second.receive_json_from()
-            self.assertEqual(departure, {
-                'type': 'player_left',
-                'player_id': first_initial['self_id'],
-            })
+                await new.disconnect()
         finally:
-            for communicator in communicators:
-                await communicator.disconnect()
+            # The old communicator may already have completed its disconnect.
+            if not old.future.done():
+                await old.disconnect()
 
-    async def test_disconnected_client_is_removed_after_heartbeats_stop(self):
-        await self._reset_local_players()
-        first = WebsocketCommunicator(
-            authenticated_room_app('first'),
-            '/ws/room/',
-        )
-        second = WebsocketCommunicator(
-            authenticated_room_app('second'),
-            '/ws/room/',
-        )
-        heartbeat_task = None
+    async def test_chat_rate_limit_and_payload_identity_validation(self):
+        communicator, joined = await self._connect_and_join('trusted-name', '1')
         try:
-            with (
-                patch('gameRoom.consumers.HEARTBEAT_SECONDS', 0.01),
-                patch('gameRoom.consumers.CLIENT_HEARTBEAT_TIMEOUT_SECONDS', 0.05),
-            ):
-                self.assertTrue((await first.connect())[0])
-                first_initial = await first.receive_json_from()
-                self.assertTrue((await second.connect())[0])
-                await second.receive_json_from()
-                await first.receive_json_from()
+            await communicator.send_json_to({
+                'type': 'chat', 'message': 'hello', 'name': 'impersonator',
+            })
+            error = await communicator.receive_json_from()
+            self.assertEqual(error['type'], 'error')
+
+            for message_number in range(5):
+                await communicator.send_json_to({
+                    'type': 'chat', 'message': f'message {message_number}',
+                })
+                event = await communicator.receive_json_from()
+                self.assertEqual(event['type'], 'chat')
+                self.assertEqual(event['name'], 'trusted-name')
+                self.assertEqual(event['player_id'], joined['self_id'])
+
+            await communicator.send_json_to({'type': 'chat', 'message': 'sixth'})
+            error = await communicator.receive_json_from()
+            self.assertEqual(error['type'], 'error')
+            self.assertIn('rate limit', error['message'])
+        finally:
+            await communicator.disconnect()
+
+    async def test_graceful_leave_is_acknowledged_and_removes_membership(self):
+        leaving, joined = await self._connect_and_join('leaving', '1')
+        peer, _ = await self._connect_and_join('peer', '2')
+        try:
+            await leaving.receive_json_from()  # player_joined
+            await leaving.send_json_to({'type': 'leave'})
+            ack = await leaving.receive_json_from()
+            departure = await peer.receive_json_from()
+            self.assertEqual(ack['type'], 'leave_ack')
+            self.assertEqual(ack['session_id'], joined['session_id'])
+            self.assertEqual(departure['type'], 'player_left')
+            self.assertEqual(departure['player_id'], joined['self_id'])
+            self.assertNotIn(joined['self_id'], network.rooms['forest'].players)
+        finally:
+            await leaving.disconnect()
+            await peer.disconnect()
+
+    async def test_heartbeat_timeout_removes_session(self):
+        keepalive = None
+        with (
+            patch('gameRoom.consumers.HEARTBEAT_INTERVAL_SECONDS', 0.01),
+            patch('gameRoom.consumers.PLAYER_TIMEOUT_SECONDS', 0.05),
+        ):
+            first, first_joined = await self._connect_and_join('first', '1')
+            second, _ = await self._connect_and_join('second', '2')
+            try:
+                await first.receive_json_from()  # second player's join event
 
                 async def keep_second_alive():
                     while True:
                         await second.send_json_to({'type': 'heartbeat'})
-                        await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.03)
 
-                heartbeat_task = asyncio.create_task(keep_second_alive())
+                keepalive = asyncio.create_task(keep_second_alive())
                 departure = await second.receive_json_from(timeout=0.5)
-                self.assertEqual(departure, {
-                    'type': 'player_left',
-                    'player_id': first_initial['self_id'],
-                })
-        finally:
-            if heartbeat_task:
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-            await first.disconnect()
-            await second.disconnect()
+                self.assertEqual(departure['type'], 'player_left')
+                self.assertEqual(departure['player_id'], first_joined['self_id'])
+            finally:
+                if keepalive:
+                    keepalive.cancel()
+                    await asyncio.gather(keepalive, return_exceptions=True)
+                if not first.future.done():
+                    await first.disconnect()
+                if not second.future.done():
+                    await second.disconnect()
 
+    async def test_outbound_buffer_coalesces_movement_and_keeps_chat(self):
+        buffer = network.OutboundBuffer(capacity=2)
+        buffer.put({'type': 'player_moved', 'player': {'id': 'p1', 'x': 1}, 'sequence': 1})
+        buffer.put({'type': 'chat', 'message': 'important', 'sequence': 2})
+        buffer.put({'type': 'player_moved', 'player': {'id': 'p1', 'x': 3}, 'sequence': 3})
 
-class GameRoomViewTests(SimpleTestCase):
-    def test_room_redirects_anonymous_users_to_login(self):
-        request = RequestFactory().get('/play/')
-        request.user = AnonymousUser()
+        self.assertEqual(len(buffer.items), 2)
+        self.assertEqual(buffer.items[0]['type'], 'chat')
+        self.assertEqual(buffer.items[1]['player']['x'], 3)
+        self.assertEqual(buffer.items[1]['sequence'], 3)
 
-        response = play(request)
+    async def test_persistence_retry_cannot_replace_delete_with_old_upsert(self):
+        worker = network.StatePersistence(asyncio.get_running_loop())
+        worker.pending['player-1'] = {
+            'operation': 'delete',
+            'player_id': 'player-1',
+            'session_id': 'session-1',
+            'session_generation': 1,
+            'state_version': 2,
+        }
 
-        self.assertEqual(response.status_code, 302)
-        self.assertIn('/login/', response.url)
+        worker._restore({
+            'operation': 'upsert',
+            'player_id': 'player-1',
+            'session_id': 'session-1',
+            'session_generation': 1,
+            'state_version': 1,
+            'payload': '{}',
+        })
+
+        self.assertEqual(worker.pending['player-1']['operation'], 'delete')
+
+    async def test_persistence_delete_uses_a_newer_tombstone_version(self):
+        worker = network.StatePersistence(asyncio.get_running_loop())
+        player = network.PlayerState(
+            player_id='player-1',
+            session_id='session-1',
+            session_generation=3,
+            user_id='user-1',
+            room_id='forest',
+            name='player',
+            avatar='classic',
+            x=5,
+            y=5,
+            state_version=8,
+        )
+
+        worker.enqueue_delete(player)
+
+        self.assertEqual(worker.pending['player-1']['state_version'], 9)
+        if worker.task:
+            worker.task.cancel()
+            await asyncio.gather(worker.task, return_exceptions=True)
