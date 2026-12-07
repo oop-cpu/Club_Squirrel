@@ -23,6 +23,11 @@ MAX_RECONNECT_RESERVATIONS = 500
 RECONNECT_GRACE_SECONDS = 30
 REDIS_PRESENCE_TTL_SECONDS = 20
 PERSISTENCE_FLUSH_INTERVAL_SECONDS = 1.0
+TOY_SPAWN_X = 50.0
+TOY_SPAWN_Y = 50.0
+TOY_GOAL_X = 85.0
+TOY_GOAL_Y = 85.0
+TOY_GOAL_RADIUS = 7.5
 
 SERVER_ID = os.environ.get('SERVER_ID') or uuid.uuid4().hex
 REDIS_KEY_PREFIX = 'club-squirrel:player:'
@@ -123,6 +128,29 @@ class RoomState:
     players: dict = field(default_factory=dict)
     connections: dict = field(default_factory=dict)
     sequence: int = 0
+    toy_x: float = TOY_SPAWN_X
+    toy_y: float = TOY_SPAWN_Y
+    toy_vx: float = 0.0
+    toy_vy: float = 0.0
+    goal_x: float = TOY_GOAL_X
+    goal_y: float = TOY_GOAL_Y
+    toy_last_touch: dict | None = None
+    toy_task: asyncio.Task | None = field(default=None, repr=False)
+
+    def toy_public(self):
+        return {
+            'x': self.toy_x,
+            'y': self.toy_y,
+            'vx': self.toy_vx,
+            'vy': self.toy_vy,
+        }
+
+    def goal_public(self):
+        return {
+            'x': self.goal_x,
+            'y': self.goal_y,
+            'radius': TOY_GOAL_RADIUS,
+        }
 
 
 rooms = {}
@@ -155,22 +183,17 @@ class OutboundBuffer:
         self.ready = asyncio.Event()
 
     def put(self, message):
-        if message.get('type') == 'player_moved':
-            player_id = message.get('player', {}).get('id')
-            if player_id:
-                for index in range(len(self.items) - 1, -1, -1):
-                    queued = self.items[index]
-                    if (
-                        queued.get('type') == 'player_moved'
-                        and queued.get('player', {}).get('id') == player_id
-                    ):
-                        del self.items[index]
-                        break
+        coalesce_key = self._coalesce_key(message)
+        if coalesce_key is not None:
+            for index in range(len(self.items) - 1, -1, -1):
+                if self._coalesce_key(self.items[index]) == coalesce_key:
+                    del self.items[index]
+                    break
 
         if len(self.items) >= self.capacity:
             movement_index = next((
                 index for index, queued in enumerate(self.items)
-                if queued.get('type') == 'player_moved'
+                if self._coalesce_key(queued) is not None
             ), None)
             if movement_index is None:
                 return False
@@ -179,6 +202,16 @@ class OutboundBuffer:
         self.items.append(message)
         self.ready.set()
         return True
+
+    @staticmethod
+    def _coalesce_key(message):
+        message_type = message.get('type')
+        if message_type == 'player_moved':
+            player_id = message.get('player', {}).get('id')
+            return ('player', player_id) if player_id else None
+        if message_type == 'toy_moved':
+            return ('toy', 'acorn')
+        return None
 
     async def get(self):
         while True:
