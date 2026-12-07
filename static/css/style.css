@@ -698,6 +698,9 @@ body:has(.login-layout) {
 
 .touch-controls {
     display: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
 }
 
 .chat-panel {
