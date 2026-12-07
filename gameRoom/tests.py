@@ -6,7 +6,7 @@ from channels.testing import WebsocketCommunicator
 from django.test import SimpleTestCase, override_settings
 
 from . import network
-from .consumers import GameRoomConsumer
+from .consumers import GameRoomConsumer, _advance_toy
 
 
 def authenticated_room_app(username, user_id):
@@ -51,6 +51,8 @@ class GameRoomNetworkTests(SimpleTestCase):
             self.assertTrue(joined['session_id'])
             self.assertEqual(joined['room_id'], 'forest')
             self.assertEqual(joined['sequence'], 1)
+            self.assertEqual(joined['toy'], {'x': 50.0, 'y': 50.0, 'vx': 0.0, 'vy': 0.0})
+            self.assertEqual(joined['goal'], {'x': 85.0, 'y': 85.0, 'radius': 7.5})
             self.assertEqual(joined['players'], [{
                 'id': joined['self_id'],
                 'name': 'Forest Fox',
@@ -318,6 +320,117 @@ class GameRoomNetworkTests(SimpleTestCase):
         self.assertEqual(buffer.items[0]['type'], 'chat')
         self.assertEqual(buffer.items[1]['player']['x'], 3)
         self.assertEqual(buffer.items[1]['sequence'], 3)
+
+    async def test_outbound_buffer_coalesces_toy_updates_without_dropping_chat(self):
+        buffer = network.OutboundBuffer(capacity=2)
+        buffer.put({'type': 'chat', 'message': 'important', 'sequence': 1})
+        buffer.put({'type': 'toy_moved', 'toy': {'x': 10}, 'sequence': 2})
+        buffer.put({'type': 'toy_moved', 'toy': {'x': 12}, 'sequence': 3})
+
+        self.assertEqual(len(buffer.items), 2)
+        self.assertEqual(buffer.items[0]['type'], 'chat')
+        self.assertEqual(buffer.items[1]['toy']['x'], 12)
+
+    async def test_players_can_push_and_observe_the_shared_toy(self):
+        first, _ = await self._connect_and_join('first', '1')
+        second, _ = await self._connect_and_join('second', '2')
+        try:
+            self.assertEqual((await first.receive_json_from())['type'], 'player_joined')
+            room = network.rooms['forest']
+            async with network.get_state_lock():
+                room.toy_x = 12.1
+                room.toy_y = 5.0
+
+            await first.send_json_to({
+                'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1,
+            })
+
+            first_movement = await first.receive_json_from()
+            first_toy_update = await first.receive_json_from()
+            second_movement = await second.receive_json_from()
+            second_toy_update = await second.receive_json_from()
+            self.assertEqual(first_movement['type'], 'player_moved')
+            self.assertEqual(first_toy_update['type'], 'toy_moved')
+            self.assertEqual(second_movement['type'], 'player_moved')
+            self.assertEqual(second_toy_update, first_toy_update)
+            self.assertGreater(first_toy_update['toy']['vx'], 0)
+            self.assertEqual(first_toy_update['sequence'], first_movement['sequence'] + 1)
+
+            rolling_update = await first.receive_json_from(timeout=0.2)
+            self.assertEqual(rolling_update['type'], 'toy_moved')
+            self.assertGreater(rolling_update['toy']['x'], first_toy_update['toy']['x'])
+            self.assertLess(rolling_update['toy']['vx'], first_toy_update['toy']['vx'])
+        finally:
+            await first.disconnect()
+            await second.disconnect()
+
+    async def test_toy_does_not_move_before_the_squirrel_picture_touches_it(self):
+        communicator, _ = await self._connect_and_join()
+        try:
+            room = network.rooms['forest']
+            async with network.get_state_lock():
+                room.toy_x = 14.0
+                room.toy_y = 5.0
+
+            await communicator.send_json_to({
+                'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1,
+            })
+            update = await communicator.receive_json_from()
+
+            self.assertEqual(update['type'], 'player_moved')
+            self.assertEqual((room.toy_vx, room.toy_vy), (0.0, 0.0))
+            self.assertEqual((room.toy_x, room.toy_y), (14.0, 5.0))
+        finally:
+            await communicator.disconnect()
+
+    async def test_toy_resets_to_spawn_when_it_touches_the_goal(self):
+        communicator, _ = await self._connect_and_join()
+        peer, _ = await self._connect_and_join('peer', '2')
+        try:
+            self.assertEqual((await communicator.receive_json_from())['type'], 'player_joined')
+            room = network.rooms['forest']
+            async with network.get_state_lock():
+                room.goal_x = 20.0
+                room.goal_y = 5.0
+                room.toy_x = 12.1
+                room.toy_y = 5.0
+
+            await communicator.send_json_to({
+                'type': 'move', 'dx': 1, 'dy': 0, 'sequence': 1,
+            })
+            movement = await communicator.receive_json_from()
+            announcement = await communicator.receive_json_from()
+            reset = await communicator.receive_json_from()
+            peer_movement = await peer.receive_json_from()
+            peer_announcement = await peer.receive_json_from()
+            peer_reset = await peer.receive_json_from()
+
+            self.assertEqual(movement['type'], 'player_moved')
+            self.assertEqual(announcement['type'], 'chat')
+            self.assertEqual(announcement['player_id'], 'server')
+            self.assertEqual(announcement['name'], 'Server')
+            self.assertEqual(announcement['message'], 'player scored a goal!')
+            self.assertEqual(peer_movement, movement)
+            self.assertEqual(peer_announcement, announcement)
+            self.assertEqual(peer_reset, reset)
+            self.assertEqual(reset['type'], 'toy_reset')
+            self.assertEqual(reset['sequence'], movement['sequence'] + 2)
+            self.assertEqual(reset['toy'], {'x': 50.0, 'y': 50.0, 'vx': 0.0, 'vy': 0.0})
+            self.assertEqual((room.toy_x, room.toy_y), (50.0, 50.0))
+        finally:
+            await communicator.disconnect()
+            await peer.disconnect()
+
+    async def test_toy_bounces_inside_the_play_area(self):
+        room = network.RoomState('forest')
+        room.toy_x = 95.9
+        room.toy_y = 50
+        room.toy_vx = 20
+
+        _advance_toy(room, 0.05)
+
+        self.assertEqual(room.toy_x, 96.0)
+        self.assertLess(room.toy_vx, 0)
 
     async def test_persistence_retry_cannot_replace_delete_with_old_upsert(self):
         worker = network.StatePersistence(asyncio.get_running_loop())

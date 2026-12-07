@@ -21,7 +21,7 @@ The Django session supplies authentication. The server validates the room ID and
 The join response contains a versioned snapshot:
 
 ```json
-{"type":"joined","room_id":"forest","self_id":"…","session_id":"…","sequence":1,"players":[]}
+{"type":"joined","room_id":"forest","self_id":"…","session_id":"…","sequence":1,"players":[],"toy":{"x":50,"y":50,"vx":0,"vy":0},"goal":{"x":85,"y":85,"radius":7.5}}
 ```
 
 Room state changes receive a monotonically increasing room sequence. The global state lock serializes membership changes, snapshot creation, and event enqueueing. A new connection receives its snapshot before later room events, so it can apply events with higher sequence numbers without missing the transition between snapshot and live updates.
@@ -33,6 +33,8 @@ Movement input is relative, never an asserted position:
 ```
 
 The server accepts only cardinal or diagonal unit directions, requires increasing per-session input sequences, limits movement to one accepted update every 50 ms, normalizes diagonal movement, caps elapsed movement time at 100 ms, and calculates coordinates at 20 map units per second. Positions are clamped to the 0–100 map bounds. The browser sends no more than 20 movement inputs per second and interpolates remote samples with a 100 ms buffer and at most 100 ms of extrapolation. These browser calculations only affect rendering.
+
+Each room also has one shared acorn toy, initialized at the center, and a goal near the lower-right corner. Accepted player movement that reaches the toy can push it in the movement direction. The server advances it at 20 Hz, applies friction, and bounces it off the play-area edges. The server tracks the last player to push it. When the acorn touches the goal, the room receives a `Server` chat message naming that player, followed by a sequenced `toy_reset` event that returns it to the center. `toy_moved` events carry the room sequence, server timestamp, position, and velocity; clients interpolate these states for rendering. Pending toy updates are coalesced in the bounded outbound queue. Toy state is transient: it resets when the room empties or the server restarts, and is not stored in Redis.
 
 The client sends an application heartbeat every 2 seconds. The server uses its monotonic clock and removes sessions after 15 seconds without valid activity. Chat messages are limited to 300 characters and five messages per player per 10 seconds. Chat identity and display name always come from the active server-side session. Inbound text frames are limited to 4 KiB and message fields are checked against each message type.
 
@@ -68,4 +70,4 @@ daphne -b 0.0.0.0 -p "$PORT" config.asgi:application
 
 Production requires `DEBUG=False`, a non-default `SECRET_KEY`, `ALLOWED_HOSTS`, `DATABASE_URL`, and an authenticated private `REDIS_URL`. Put TLS/WSS termination in front of Daphne, use a process supervisor or container restart policy, and route the platform health check to `/healthz/`. Do not use the WSGI `gunicorn` entry point for the multiplayer service.
 
-The 50–100 player target has not been load-tested. The automated suite covers protocol validation, session replacement, reconnect recovery, room isolation, movement authority, heartbeat cleanup, chat throttling, graceful leave, and queue coalescing. A deployment load test is still required to validate 100 concurrent players, Redis interruption and recovery, restart behavior, latency, bandwidth, and extended operation.
+The 50–100 player target has not been load-tested. The automated suite covers protocol validation, session replacement, reconnect recovery, room isolation, movement authority, shared-toy pushes, goal resets and bounds, heartbeat cleanup, chat throttling, graceful leave, and queue coalescing. A deployment load test is still required to validate 100 concurrent players, Redis interruption and recovery, restart behavior, latency, bandwidth, and extended operation.

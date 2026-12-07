@@ -3,6 +3,8 @@
     const loadingScreen = document.getElementById('loading-screen');
     const roomMessage = document.getElementById('room-message');
     const playArea = document.getElementById('play-area');
+    const goalElement = document.getElementById('toy-goal');
+    const toyElement = document.getElementById('room-toy');
     const playersElement = document.getElementById('players');
     const chatMessages = document.getElementById('chat-messages');
     const chatForm = document.getElementById('chat-form');
@@ -13,6 +15,7 @@
     const avatarSource = playersElement.dataset.avatarSrc;
     const players = new Map();
     const remoteSamples = new Map();
+    const toySamples = [];
     const allowedAvatars = ['classic', 'golden', 'forest', 'shadow'];
     const interpolationDelay = 100;
     const maximumExtrapolation = 100;
@@ -292,7 +295,81 @@
                 samples.shift();
             }
         }
+        renderInterpolatedToy(renderTime);
         window.requestAnimationFrame(renderInterpolatedPlayers);
+    }
+
+    function renderToy(toy, immediate = false, serverTimestamp = null) {
+        if (!toy || ![toy.x, toy.y, toy.vx, toy.vy].every(Number.isFinite)) return;
+        const now = clientTimeForServerTimestamp(serverTimestamp);
+        if (immediate) {
+            const priorTime = now - interpolationDelay;
+            const priorSeconds = interpolationDelay / 1000;
+            toySamples.splice(0, toySamples.length,
+                {
+                    time: priorTime,
+                    x: Math.max(4, Math.min(96, toy.x - toy.vx * priorSeconds)),
+                    y: Math.max(4, Math.min(96, toy.y - toy.vy * priorSeconds)),
+                    vx: toy.vx,
+                    vy: toy.vy,
+                },
+                {time: now, x: toy.x, y: toy.y, vx: toy.vx, vy: toy.vy},
+            );
+            toyElement.style.left = `${toy.x}%`;
+            toyElement.style.top = `${toy.y}%`;
+            return;
+        }
+
+        toySamples.push({
+            time: now,
+            x: toy.x,
+            y: toy.y,
+            vx: toy.vx,
+            vy: toy.vy,
+        });
+        if (toySamples.length > 8) toySamples.splice(0, toySamples.length - 8);
+    }
+
+    function renderGoal(goal) {
+        if (!goal || ![goal.x, goal.y, goal.radius].every(Number.isFinite)) return;
+        goalElement.style.left = `${goal.x}%`;
+        goalElement.style.top = `${goal.y}%`;
+        goalElement.style.width = `${goal.radius * 2}%`;
+        goalElement.style.height = `${goal.radius * 2}%`;
+    }
+
+    function renderInterpolatedToy(renderTime) {
+        if (!toySamples.length) return;
+        let left = toySamples[0];
+        let right = null;
+        for (let index = 1; index < toySamples.length; index++) {
+            if (toySamples[index].time >= renderTime) {
+                right = toySamples[index];
+                left = toySamples[index - 1];
+                break;
+            }
+        }
+
+        let nextX = left.x;
+        let nextY = left.y;
+        if (right && right.time > left.time) {
+            const amount = Math.max(0, Math.min(1, (renderTime - left.time) / (right.time - left.time)));
+            nextX = left.x + (right.x - left.x) * amount;
+            nextY = left.y + (right.y - left.y) * amount;
+        } else if (renderTime > toySamples[toySamples.length - 1].time) {
+            const latest = toySamples[toySamples.length - 1];
+            const elapsed = Math.min(maximumExtrapolation, renderTime - latest.time) / 1000;
+            const friction = 0.8;
+            const distanceFactor = (1 - Math.exp(-friction * elapsed)) / friction;
+            nextX = latest.x + latest.vx * distanceFactor;
+            nextY = latest.y + latest.vy * distanceFactor;
+        }
+
+        toyElement.style.left = `${Math.max(4, Math.min(96, nextX))}%`;
+        toyElement.style.top = `${Math.max(4, Math.min(96, nextY))}%`;
+        while (toySamples.length > 2 && toySamples[1].time < renderTime - maximumExtrapolation) {
+            toySamples.shift();
+        }
     }
     window.requestAnimationFrame(renderInterpolatedPlayers);
 
@@ -355,8 +432,11 @@
             lastRoomSequence = message.sequence;
             players.clear();
             remoteSamples.clear();
+            toySamples.length = 0;
             playersElement.replaceChildren();
             message.players.forEach((player) => renderPlayer(player, true, message.server_time_ms));
+            renderToy(message.toy, true, message.server_time_ms);
+            renderGoal(message.goal);
             socketReady = true;
             chatSend.disabled = false;
             status.textContent = `Connected to ${message.room_id}`;
@@ -375,6 +455,10 @@
             renderPlayer(message.player, false, message.server_time_ms);
         } else if (message.type === 'player_left') {
             removePlayer(message.player_id);
+        } else if (message.type === 'toy_moved') {
+            renderToy(message.toy, false, message.server_time_ms);
+        } else if (message.type === 'toy_reset') {
+            renderToy(message.toy, true, message.server_time_ms);
         } else if (message.type === 'chat') {
             addChatMessage(message.name, message.message);
             if (message.player_id !== ownPlayerId) playSquirrelSound('chat');
