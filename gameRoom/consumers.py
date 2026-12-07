@@ -20,6 +20,9 @@ from .network import (
     PlayerState,
     RECONNECT_GRACE_SECONDS,
     RoomState,
+    TOY_GOAL_RADIUS,
+    TOY_SPAWN_X,
+    TOY_SPAWN_Y,
     get_persistence_worker,
     get_state_lock,
     pending_connections,
@@ -47,6 +50,17 @@ MESSAGE_RATE_WINDOW_SECONDS = 1
 MAX_SEQUENCE_GAP = 10_000
 ALLOWED_AVATARS = frozenset({'classic', 'golden', 'forest', 'shadow'})
 ROOM_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{1,32}$')
+TOY_TICK_SECONDS = 0.05
+TOY_FRICTION_PER_SECOND = 0.8
+TOY_BOUNCE_FACTOR = 0.9
+TOY_STOP_SPEED = 0.5
+TOY_MAX_SPEED = 45.0
+TOY_PUSH_IMPULSE = 9.0
+TOY_COLLISION_RADIUS = 4.0
+PLAYER_COLLISION_HALF_WIDTH = 3.2
+PLAYER_COLLISION_HALF_HEIGHT = 5.8
+TOY_COLLISION_HALF_WIDTH = 3.0
+TOY_COLLISION_HALF_HEIGHT = 4.3
 
 
 def _strict_json_constant(value):
@@ -89,6 +103,34 @@ def _spawn_position(room):
             if position not in occupied:
                 return position
     return None
+
+
+def _advance_toy(room, delta_seconds):
+    """Advance the shared toy using server-owned friction and wall bounces."""
+    radius = TOY_COLLISION_RADIUS
+    room.toy_x += room.toy_vx * delta_seconds
+    room.toy_y += room.toy_vy * delta_seconds
+
+    if room.toy_x < radius:
+        room.toy_x = radius
+        room.toy_vx = abs(room.toy_vx) * TOY_BOUNCE_FACTOR
+    elif room.toy_x > 100 - radius:
+        room.toy_x = 100 - radius
+        room.toy_vx = -abs(room.toy_vx) * TOY_BOUNCE_FACTOR
+
+    if room.toy_y < radius:
+        room.toy_y = radius
+        room.toy_vy = abs(room.toy_vy) * TOY_BOUNCE_FACTOR
+    elif room.toy_y > 100 - radius:
+        room.toy_y = 100 - radius
+        room.toy_vy = -abs(room.toy_vy) * TOY_BOUNCE_FACTOR
+
+    friction = math.exp(-TOY_FRICTION_PER_SECOND * delta_seconds)
+    room.toy_vx *= friction
+    room.toy_vy *= friction
+    if math.hypot(room.toy_vx, room.toy_vy) < TOY_STOP_SPEED:
+        room.toy_vx = 0.0
+        room.toy_vy = 0.0
 
 
 class GameRoomConsumer(AsyncJsonWebsocketConsumer):
@@ -336,6 +378,8 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
                         'sequence': target_room.sequence,
                         'server_time_ms': int(time.time() * 1000),
                         'players': [player.public() for player in target_room.players.values()],
+                        'toy': target_room.toy_public(),
+                        'goal': target_room.goal_public(),
                     }
                     self.enqueue(snapshot)
                     if previous and previous['room'] is target_room:
@@ -397,6 +441,7 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
             )
             magnitude = math.hypot(dx, dy)
             distance = MOVE_SPEED_UNITS_PER_SECOND * delta
+            previous_x, previous_y = player.x, player.y
             player.x = round(max(0.0, min(100.0, player.x + dx / magnitude * distance)), 3)
             player.y = round(max(0.0, min(100.0, player.y + dy / magnitude * distance)), 3)
             player.last_move_at = now
@@ -411,9 +456,138 @@ class GameRoomConsumer(AsyncJsonWebsocketConsumer):
                 'server_time_ms': int(time.time() * 1000),
             }
             self._broadcast_locked(self.room, event)
+            if self._try_push_toy_locked(
+                player,
+                previous_x,
+                previous_y,
+                dx / magnitude,
+                dy / magnitude,
+                distance,
+            ):
+                if not self._reset_toy_if_goal_locked(self.room):
+                    self._emit_toy_locked(self.room)
+                    if not self.room.toy_task or self.room.toy_task.done():
+                        self.room.toy_task = asyncio.create_task(self._animate_toy(self.room))
             worker = get_persistence_worker()
             if worker:
                 worker.enqueue_state(player)
+
+    def _try_push_toy_locked(
+        self,
+        player,
+        previous_x,
+        previous_y,
+        direction_x,
+        direction_y,
+        player_distance,
+    ):
+        room = self.room
+        offset_x = player.x - room.toy_x
+        offset_y = player.y - room.toy_y
+        overlap_x = (
+            PLAYER_COLLISION_HALF_WIDTH + TOY_COLLISION_HALF_WIDTH - abs(offset_x)
+        )
+        overlap_y = (
+            PLAYER_COLLISION_HALF_HEIGHT + TOY_COLLISION_HALF_HEIGHT - abs(offset_y)
+        )
+        toward_toy = (
+            (room.toy_x - previous_x) * direction_x
+            + (room.toy_y - previous_y) * direction_y
+        ) > 0
+        if overlap_x < 0 or overlap_y < 0 or not toward_toy:
+            return False
+
+        clear_distance = []
+        if direction_x:
+            clear_distance.append(overlap_x / abs(direction_x))
+        if direction_y:
+            clear_distance.append(overlap_y / abs(direction_y))
+        push_distance = min(player_distance, *clear_distance)
+        room.toy_x = max(
+            TOY_COLLISION_RADIUS,
+            min(100 - TOY_COLLISION_RADIUS, room.toy_x + direction_x * push_distance),
+        )
+        room.toy_y = max(
+            TOY_COLLISION_RADIUS,
+            min(100 - TOY_COLLISION_RADIUS, room.toy_y + direction_y * push_distance),
+        )
+
+        room.toy_vx += direction_x * TOY_PUSH_IMPULSE
+        room.toy_vy += direction_y * TOY_PUSH_IMPULSE
+        speed = math.hypot(room.toy_vx, room.toy_vy)
+        if speed > TOY_MAX_SPEED:
+            scale = TOY_MAX_SPEED / speed
+            room.toy_vx *= scale
+            room.toy_vy *= scale
+        room.toy_last_touch = {
+            'player_id': player.player_id,
+            'name': player.name,
+        }
+        return True
+
+    def _emit_toy_locked(self, room):
+        room.sequence += 1
+        self._broadcast_locked(room, {
+            'type': 'toy_moved',
+            'toy': room.toy_public(),
+            'sequence': room.sequence,
+            'server_time_ms': int(time.time() * 1000),
+        })
+
+    def _reset_toy_if_goal_locked(self, room):
+        goal_distance = math.hypot(room.toy_x - room.goal_x, room.toy_y - room.goal_y)
+        if goal_distance > TOY_GOAL_RADIUS + TOY_COLLISION_RADIUS:
+            return False
+
+        last_touch = room.toy_last_touch
+        room.toy_x = TOY_SPAWN_X
+        room.toy_y = TOY_SPAWN_Y
+        room.toy_vx = 0.0
+        room.toy_vy = 0.0
+        room.toy_last_touch = None
+        task = room.toy_task
+        room.toy_task = None
+        if task and task is not asyncio.current_task():
+            task.cancel()
+
+        if last_touch:
+            room.sequence += 1
+            self._broadcast_locked(room, {
+                'type': 'chat',
+                'player_id': 'server',
+                'name': 'Server',
+                'message': f"{last_touch['name']} scored a goal!",
+                'sequence': room.sequence,
+                'server_time_ms': int(time.time() * 1000),
+            })
+
+        room.sequence += 1
+        self._broadcast_locked(room, {
+            'type': 'toy_reset',
+            'toy': room.toy_public(),
+            'sequence': room.sequence,
+            'server_time_ms': int(time.time() * 1000),
+        })
+        return True
+
+    async def _animate_toy(self, room):
+        try:
+            while True:
+                await asyncio.sleep(TOY_TICK_SECONDS)
+                async with get_state_lock():
+                    if rooms.get(room.room_id) is not room or not room.players:
+                        return
+                    _advance_toy(room, TOY_TICK_SECONDS)
+                    if self._reset_toy_if_goal_locked(room):
+                        return
+                    self._emit_toy_locked(room)
+                    if room.toy_vx == 0 and room.toy_vy == 0:
+                        return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if room.toy_task is asyncio.current_task():
+                room.toy_task = None
 
     async def _change_avatar(self, content):
         avatar = content.get('avatar')

@@ -128,7 +128,6 @@
                 <h2 id="room-title">Game Room</h2>
                 <p id="connection-status" role="status" aria-live="polite">Connecting...</p>
             </div>
-            <p class="room-instructions">Use WASD, the arrow keys, or the touch controls to move. The room supports up to 100 players.</p>
             <!-- Player customization -->
             <div class="avatar-customization">
                 <label for="avatar-select">Customize Your Squirrel:</label>
@@ -141,6 +140,16 @@
                 </select>
             </div>
             <div id="play-area" class="play-area" tabindex="0" aria-label="Game area. Focus here and use WASD or arrow keys to move.">
+                <div id="toy-goal" class="toy-goal" role="img" aria-label="Acorn goal">
+                    <span>GOAL</span>
+                </div>
+                <img
+                    id="room-toy"
+                    class="room-toy"
+                    src="{% static 'images/good_acorn.png' %}"
+                    alt="Acorn toy that players can push"
+                    draggable="false"
+                >
                 <div
                     id="players"
                     class="players"
